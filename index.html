@@ -3162,11 +3162,18 @@ function decodeStringBytes(bytes, preferSjis = false) {
   return textDecoderSjis.decode(bytes);
 }
 
+let textDecoderUtf16Le = null;
+try {
+  textDecoderUtf16Le = new TextDecoder('utf-16le', { fatal: false });
+} catch {
+  textDecoderUtf16Le = null;
+}
+
 /**
  * Convert raw JWW penWidth (1/100mm or width index) to visual stroke width
  * without collapsing distinct thicknesses.
  */
-function mapJwwPenWidth(rawWidth, penColor, penWidthsTable) {
+function mapJwwPenWidth(rawWidth, penColor, penWidthsTable, is100thMmMode = false) {
   let w = Number(rawWidth) || 0;
   if (w === 0 && penWidthsTable) {
     const fromTable = penWidthsTable[penColor];
@@ -3175,8 +3182,8 @@ function mapJwwPenWidth(rawWidth, penColor, penWidthsTable) {
     }
   }
   if (w <= 0) return 1;
-  if (w <= 16) return w; // Small index or logical px (1..16) roundtrips identically
-  // JWW 1/100mm mode (e.g. 18=0.18mm, 25=0.25mm, 35=0.35mm, 50=0.50mm, 70=0.70mm, 100=1.00mm)
+  if (!is100thMmMode && w <= 16) return w; // Small index or logical px (1..16) roundtrips identically
+  // JWW 1/100mm mode (e.g. 13=0.13mm, 18=0.18mm, 25=0.25mm, 35=0.35mm, 50=0.50mm, 70=0.70mm, 100=1.00mm)
   return Math.max(0.5, Math.round((w / 25) * 10) / 10);
 }
 
@@ -3407,6 +3414,13 @@ class BinaryReader {
     return v;
   }
 
+  readI32() {
+    if (this.offset + 4 > this.buf.byteLength) throw new Error(`EOF at ${this.offset}`);
+    const v = this.view.getInt32(this.offset, true);
+    this.offset += 4;
+    return v;
+  }
+
   readF64() {
     if (this.offset + 8 > this.buf.byteLength) throw new Error(`EOF at ${this.offset}`);
     const v = this.view.getFloat64(this.offset, true);
@@ -3414,24 +3428,53 @@ class BinaryReader {
     return v;
   }
 
-  readCString(preferSjisOverride = undefined) {
-    if (this.remaining() < 1) return '';
+  readCStringRaw() {
+    if (this.remaining() < 1) return { bytes: new Uint8Array(0), isUtf16: false };
     let len = this.readU8();
     if (len === 0xff) {
-      if (this.remaining() < 2) return '';
-      len = this.readU16();
-      if (len === 0xffff) {
-        if (this.remaining() < 4) return '';
+      if (this.remaining() < 2) return { bytes: new Uint8Array(0), isUtf16: false };
+      const w = this.readU16();
+      if (w === 0xfffe) {
+        // MFC Unicode CString prefix (0xFF 0xFE 0xFF): followed by UTF-16LE char count
+        if (this.remaining() < 1) return { bytes: new Uint8Array(0), isUtf16: true };
+        let uLen = this.readU8();
+        if (uLen === 0xff) {
+          if (this.remaining() < 2) return { bytes: new Uint8Array(0), isUtf16: true };
+          uLen = this.readU16();
+          if (uLen === 0xffff) {
+            if (this.remaining() < 4) return { bytes: new Uint8Array(0), isUtf16: true };
+            uLen = this.readU32();
+          }
+        }
+        const byteLen = Math.min(uLen * 2, this.remaining());
+        return { bytes: byteLen > 0 ? this.readBytes(byteLen) : new Uint8Array(0), isUtf16: true };
+      } else if (w === 0xffff) {
+        if (this.remaining() < 4) return { bytes: new Uint8Array(0), isUtf16: false };
         len = this.readU32();
+      } else {
+        len = w;
       }
     }
-    if (len === 0) return '';
+    if (len === 0) return { bytes: new Uint8Array(0), isUtf16: false };
     if (len > this.remaining()) {
       len = this.remaining();
     }
-    const b = this.readBytes(len);
+    return { bytes: this.readBytes(len), isUtf16: false };
+  }
+
+  readCString(preferSjisOverride = undefined) {
+    const { bytes, isUtf16 } = this.readCStringRaw();
+    if (bytes.length === 0) return '';
+    if (isUtf16) {
+      if (textDecoderUtf16Le) return textDecoderUtf16Le.decode(bytes);
+      let s = '';
+      for (let i = 0; i + 1 < bytes.length; i += 2) {
+        s += String.fromCharCode(bytes[i] | (bytes[i + 1] << 8));
+      }
+      return s;
+    }
     const useSjis = preferSjisOverride !== undefined ? preferSjisOverride : this.preferSjis;
-    return decodeStringBytes(b, useSjis);
+    return decodeStringBytes(bytes, useSjis);
   }
 
   readCDataHeader(version = 700) {
@@ -3663,11 +3706,15 @@ function writeEntityPayload(w, ent, writeClassTag, blockIdToNumber) {
       if (pts.length <= 4) {
         writeClassTag('CDataSolid');
         w.writeCDataHeader({ ...ent, penColor });
-        for (let i = 0; i < 4; i++) {
-          const p = pts[i] || pts[pts.length - 1] || { x: 0, y: 0 };
-          w.writeF64(p.x);
-          w.writeF64(p.y);
-        }
+        // Official Win JWW CDataSolid vertex order: m_start (p0), m_end (p3), m_DPoint2 (p1), m_DPoint3 (p2)
+        const p0 = pts[0] || { x: 0, y: 0 };
+        const p1 = pts[1] || p0;
+        const p2 = pts[2] || p1;
+        const p3 = pts[3] || p2;
+        w.writeF64(p0.x); w.writeF64(p0.y);
+        w.writeF64(p3.x); w.writeF64(p3.y);
+        w.writeF64(p1.x); w.writeF64(p1.y);
+        w.writeF64(p2.x); w.writeF64(p2.y);
         if (penColor === 10) w.writeU32(colorRef);
       } else {
         // Fan-chunk N-vertex polygon into 4-pt CDataSolid quads/triangles for Win JWW compatibility
@@ -3678,10 +3725,11 @@ function writeEntityPayload(w, ent, writeClassTag, blockIdToNumber) {
           const p3 = i + 2 < pts.length ? pts[i + 2] : p2;
           writeClassTag('CDataSolid');
           w.writeCDataHeader({ ...ent, penColor });
+          // Official Win JWW CDataSolid vertex order: m_start (p0), m_end (p3), m_DPoint2 (p1), m_DPoint3 (p2)
           w.writeF64(p0.x); w.writeF64(p0.y);
+          w.writeF64(p3.x); w.writeF64(p3.y);
           w.writeF64(p1.x); w.writeF64(p1.y);
           w.writeF64(p2.x); w.writeF64(p2.y);
-          w.writeF64(p3.x); w.writeF64(p3.y);
           if (penColor === 10) w.writeU32(colorRef);
         }
       }
@@ -3799,8 +3847,10 @@ function writeJwwBinary(doc) {
   const w = new BinaryWriter(65536);
 
   // 1. Magic "JwwData." (8 bytes) + Version DWORD (4 bytes)
+  // Writer always emits v700+ entity layout (v351+ penWidth & v420+ CDataSunpou SXF block)
   w.writeAscii(JWW_MAGIC);
-  w.writeU32(doc.version || JWW_DEFAULT_VERSION);
+  const outVersion = Math.max(Number(doc.version) || JWW_DEFAULT_VERSION, JWW_DEFAULT_VERSION);
+  w.writeU32(outVersion);
 
   // 2. Memo CString (m_strMemo)
   const defaultMemo = `Jw_cad Web Compatible|${doc.title || '無題.jww'}`;
@@ -3844,11 +3894,12 @@ function writeJwwBinary(doc) {
       w.writeCString(grp?.layers?.[l]?.name || '');
     }
   }
-  if (doc.penColorPalette || doc.penWidths) {
+  if (doc.penColorPalette || doc.penWidths || doc.is100thMmMode) {
     w.writeAscii('JWWPAL01');
     w.writeCString(JSON.stringify({
       penColorPalette: doc.penColorPalette || null,
-      penWidths: doc.penWidths || null
+      penWidths: doc.penWidths || null,
+      is100thMmMode: Boolean(doc.is100thMmMode)
     }));
   }
 
@@ -3858,7 +3909,7 @@ function writeJwwBinary(doc) {
   const blockIdToNumber = new Map();
   let nextBlockNum = 1;
   for (const bd of blockEntries) {
-    const num = Number.isInteger(bd.number) && bd.number > 0 ? bd.number : nextBlockNum++;
+    const num = Number.isInteger(bd.number) && bd.number >= 0 ? bd.number : nextBlockNum++;
     blockIdToNumber.set(bd.id, num);
     if (num >= nextBlockNum) nextBlockNum = num + 1;
   }
@@ -3937,7 +3988,7 @@ function writeJwwBinary(doc) {
   for (const bd of blockEntries) {
     writeClassTag('CDataList');
     w.writeCDataHeader({ penColor: 1, penStyle: 1, penWidth: 1, layer: 0, gLayer: 0 });
-    w.writeU32(blockIdToNumber.get(bd.id) || 1);
+    w.writeU32(blockIdToNumber.get(bd.id) ?? 1);
     w.writeU32(1); // m_bReffered
     w.writeU32(Math.floor(Date.now() / 1000)); // m_time
     w.writeCString(bd.name || bd.id);
@@ -3989,41 +4040,226 @@ function writeJwwBinary(doc) {
   return w.toUint8Array();
 }
 
+const JWW_KNOWN_CLASSES = [
+  'CDataSen',
+  'CDataEnko',
+  'CDataTen',
+  'CDataMoji',
+  'CDataSolid',
+  'CDataSunpou',
+  'CDataBlock',
+  'CDataList'
+];
+
+/**
+ * Check if an MFC CRuntimeClass signature (FF FF <schema:2> <len:2> "CData...")
+ * starts at the exact given offset, and return its class name or null.
+ */
+function getKnownClassNameAt(bytes, pos) {
+  if (pos < 0 || pos + 14 > bytes.length) return null;
+  if (bytes[pos] !== 0xff || bytes[pos + 1] !== 0xff) return null;
+  const nameLen = bytes[pos + 4] | (bytes[pos + 5] << 8);
+  if (nameLen < 8 || nameLen > 14 || pos + 6 + nameLen > bytes.length) return null;
+  let name = '';
+  for (let k = 0; k < nameLen; k++) {
+    name += String.fromCharCode(bytes[pos + 6 + k]);
+  }
+  return JWW_KNOWN_CLASSES.includes(name) ? name : null;
+}
+
 /**
  * Scan binary buffer for the first MFC CRuntimeClass signature:
  * FF FF <schema:2> <len:2> "CData..."
  */
 function findFirstClassTagOffset(bytes, startSearch = 12) {
-  const knownClasses = [
-    'CDataSen',
-    'CDataEnko',
-    'CDataTen',
-    'CDataMoji',
-    'CDataSolid',
-    'CDataSunpou',
-    'CDataBlock',
-    'CDataList'
-  ];
-  for (let i = startSearch; i < bytes.length - 14; i++) {
-    if (bytes[i] === 0xff && bytes[i + 1] === 0xff) {
-      const nameLen = bytes[i + 4] | (bytes[i + 5] << 8);
-      if (nameLen >= 8 && nameLen <= 14 && i + 6 + nameLen <= bytes.length) {
-        let name = '';
-        for (let k = 0; k < nameLen; k++) {
-          name += String.fromCharCode(bytes[i + 6 + k]);
-        }
-        if (knownClasses.includes(name)) {
-          return i;
-        }
-      }
+  for (let i = Math.max(0, startSearch); i < bytes.length - 14; i++) {
+    if (getKnownClassNameAt(bytes, i) !== null) {
+      return i;
     }
   }
   return -1;
 }
 
 /**
- * Try to extract Windows JWW screen/printer pen color & width tables from header bytes.
- * Validates COLORREF top byte == 0x00, plausible widths, and non-degenerate colors.
+ * Validate whether `pos` is a genuine MFC CObList start for the main entity list.
+ * Prevents misaligned header parsing (e.g. v8.25a+ / 3rd-party JWW extensions)
+ * from silently reading garbage instead of falling back to signature scan.
+ */
+function isValidEntityListStart(r, pos, headerSearchStart) {
+  if (pos < 0 || pos + 2 > r.bytes.length) return false;
+  let count = r.view.getUint16(pos, true);
+  let afterCount = pos + 2;
+  if (count === 0xffff) {
+    if (pos + 6 > r.bytes.length) return false;
+    count = r.view.getUint32(pos + 2, true);
+    afterCount = pos + 6;
+    if (count < 0xffff || count > 500000) return false;
+  }
+  if (count > 500000) return false;
+
+  if (count === 0) {
+    const firstTag = findFirstClassTagOffset(r.bytes, headerSearchStart);
+    if (firstTag === -1) return true; // Truly empty drawing
+    if (firstTag < afterCount) return false; // Header parser overshot past first entity
+    const cls = getKnownClassNameAt(r.bytes, firstTag);
+    if (cls !== 'CDataList') return false; // Main entities exist, so count=0 is wrong
+    // Blocks-only file: CDataList must immediately follow 2-byte or 6-byte block list count
+    return firstTag === afterCount + 2 || firstTag === afterCount + 6;
+  }
+
+  // Non-empty main entity list: must start with null ptr (0x0000) or known CRuntimeClass tag (0xFFFF...)
+  if (afterCount + 2 > r.bytes.length) return false;
+  const firstWord = r.view.getUint16(afterCount, true);
+  if (firstWord === 0x0000) return true;
+  return getKnownClassNameAt(r.bytes, afterCount) !== null;
+}
+
+/**
+ * Parse official Windows Jw_cad JWWHead (v230 through v800+) sequentially
+ * starting immediately after the 16x16 layer-group table.
+ * Populates layer/group names, screen/printer pen color & width tables,
+ * SXF v420+ extended color tables (100..356), and maxDrawWid (-101 = 1/100mm mode).
+ * Leaves r.offset positioned at the exact start of the main entity CObList.
+ */
+function parseWinJwwHeader(r, version, layerGroups) {
+  // 14 dummy DWORDs + 5 dimension DWORDs + 1 dummy DWORD = 20 DWORDs (80 bytes)
+  r.readBytes(80);
+
+  // m_nMaxDrawWid: -101 means 1/100mm line width mode
+  const maxDrawWid = r.readI32();
+
+  // Printer origin (2 doubles), printer scale (1 double), rot/base (1 DWORD),
+  // grid mode (1 DWORD), grid min/x/y/origin (5 doubles)
+  // = 8*8 + 2*4 = 72 bytes
+  r.readBytes(72);
+
+  // Layer names: m_aStrLayName[16][16] (Shift-JIS)
+  for (let g = 0; g < 16; g++) {
+    for (let l = 0; l < 16; l++) {
+      const lName = r.readCString(true);
+      if (lName && layerGroups[g]?.layers?.[l]) {
+        layerGroups[g].layers[l].name = lName;
+      }
+    }
+  }
+
+  // Layer group names: m_aStrGLayName[16] (Shift-JIS)
+  for (let g = 0; g < 16; g++) {
+    const gName = r.readCString(true);
+    if (gName && layerGroups[g]) {
+      layerGroups[g].name = gName;
+    }
+  }
+
+  // Shadow settings: m_dKageLevel(8), m_dKageIdo(8), m_nKage9_15Flg(4), m_dKabeKageLevel(8) = 28 bytes
+  r.readBytes(28);
+
+  // Sky diagram settings (v300+): m_dTenkuuZuLevel(8), m_dTenkuuZuEnkoR(8) = 16 bytes
+  if (version >= 300) {
+    r.readBytes(16);
+  }
+
+  // 2.5D unit (4) + view scale/origin (24) + range scale/origin (24) = 52 bytes
+  r.readBytes(52);
+
+  // Mark jump zoom table: v300+ has 8 * (3 doubles + 1 DWORD = 28B) = 224B; v230 has 4 * (3 doubles = 24B) = 96B
+  if (version >= 300) {
+    r.readBytes(224);
+    // v300+ dummy + m_dMojiBG + m_nMojiBG: 3 doubles + 1 DWORD + 3 doubles + 1 DWORD = 56 bytes
+    r.readBytes(56);
+  } else {
+    r.readBytes(96);
+  }
+
+  // Double-line spacing m_adFukusenSuuchi[0..9] (80) + m_dRyoygawaFukusenTomeDe (8) = 88 bytes
+  r.readBytes(88);
+
+  // Screen pen table m_Pen[0..9]: 10 * (DWORD colorRef, DWORD width) = 80 bytes
+  const scrCols = new Uint32Array(10);
+  const scrWids = new Uint32Array(10);
+  for (let i = 0; i <= 9; i++) {
+    scrCols[i] = r.readU32();
+    scrWids[i] = r.readU32();
+  }
+
+  // Printer pen table m_PrtPen[0..9]: 10 * (DWORD colorRef, DWORD width, double dotRadius) = 160 bytes
+  const prtCols = new Uint32Array(10);
+  const prtWids = new Uint32Array(10);
+  for (let i = 0; i <= 9; i++) {
+    prtCols[i] = r.readU32();
+    prtWids[i] = r.readU32();
+    r.readF64(); // m_adPrtTenHankei
+  }
+
+  const penColorPalette = {};
+  const penWidths = {};
+  for (let i = 1; i <= 9; i++) {
+    penColorPalette[i] = {
+      dark: bgrColorRefToHex(scrCols[i]),
+      light: bgrColorRefToHex(prtCols[i])
+    };
+    penWidths[i] = prtWids[i] > 0 ? prtWids[i] : (scrWids[i] > 0 ? scrWids[i] : 1);
+  }
+
+  // Line types: m_alLType1[2..9] (8*16=128) + m_alLType2[11..15] (5*20=100) + m_alLType3[16..19] (4*16=64) = 292 bytes
+  r.readBytes(292);
+
+  // Display/print flags (11 DWORDs) + draw time (1 DWORD) + 2.5D eye init & H angles (4 DWORDs) = 16 DWORDs (64 bytes)
+  // + 2.5D eye Z/Y/V (5 doubles) + last length/box/radius (4 doubles) = 9 doubles (72 bytes)
+  // + solid arbitrary color flag & RGB (2 DWORDs = 8 bytes)
+  // Total = 144 bytes
+  r.readBytes(144);
+
+  // SXF extended colors & line types (v420+)
+  if (version >= 420) {
+    const sxfScrCols = new Uint32Array(257);
+    const sxfScrWids = new Uint32Array(257);
+    for (let n = 0; n <= 256; n++) {
+      sxfScrCols[n] = r.readU32();
+      sxfScrWids[n] = r.readU32();
+    }
+    for (let n = 0; n <= 256; n++) {
+      r.readCString(true); // m_astrUDColorName[n]
+      const prtCol = r.readU32();
+      const prtWid = r.readU32();
+      r.readF64(); // m_adPrtTenHankei
+      const colIdx = n + 100; // SXCOL_EXT = 100
+      penColorPalette[colIdx] = {
+        dark: bgrColorRefToHex(sxfScrCols[n]),
+        light: bgrColorRefToHex(prtCol)
+      };
+      if (prtWid > 0 || sxfScrWids[n] > 0) {
+        penWidths[colIdx] = prtWid > 0 ? prtWid : sxfScrWids[n];
+      }
+    }
+
+    // SXF extended line types: 33 * (4 DWORDs = 16B) = 528 bytes
+    r.readBytes(33 * 16);
+    for (let n = 0; n <= 32; n++) {
+      r.readCString(true); // m_astrUDLTypeName[n]
+      r.readU32(); // m_anUDLTypeSegment[n]
+      r.readBytes(10 * 8); // m_aadUDLTypePitch[n][1..10]
+    }
+  }
+
+  // Font table m_Moji[1..10]: 10 * (3 doubles + 1 DWORD = 28B) = 280 bytes
+  r.readBytes(280);
+
+  // Active text settings + alignment offsets:
+  // 3 doubles (24) + 2 DWORDs (8) + 2 doubles (16) + 1 DWORD (4) + 6 doubles (48) = 100 bytes
+  r.readBytes(100);
+
+  return {
+    penColorPalette,
+    penWidths,
+    maxDrawWid,
+    is100thMmMode: maxDrawWid === -101
+  };
+}
+
+/**
+ * Fallback heuristic to extract Windows JWW screen/printer pen color & width tables
+ * when sequential header parsing cannot be used (e.g. legacy pre-v230 or truncated header).
  */
 function extractWinJwwPenTables(r, startPos, endPos) {
   // Screen pen table: 10 * (DWORD colorRef, DWORD width) = 80 bytes
@@ -4041,7 +4277,6 @@ function extractWinJwwPenTables(r, startPos, endPos) {
       if (!isPlausibleColorRef(col)) return false;
       if (wid > 100) return false;
       if (i >= 1 && i <= 9) {
-        if (wid === 0) return false;
         distinctColors.add(col);
         if (col !== 0) nonZeroCount++;
       }
@@ -4057,7 +4292,6 @@ function extractWinJwwPenTables(r, startPos, endPos) {
       const dotR = r.view.getFloat64(base + 8, true);
       if (!isPlausibleColorRef(col)) return false;
       if (wid > 500) return false;
-      if (i >= 1 && i <= 9 && wid === 0) return false;
       if (!Number.isFinite(dotR) || dotR < 0 || dotR > 50) return false;
       // Reject subnormal float artifacts from misaligned DWORDs
       if (dotR > 0 && dotR < 1e-4) return false;
@@ -4065,7 +4299,7 @@ function extractWinJwwPenTables(r, startPos, endPos) {
     return true;
   };
 
-  for (let pos = startPos; pos <= endPos - 240; pos += 4) {
+  for (let pos = startPos; pos <= endPos - 240; pos += 1) {
     if (isPlausibleScreenTable(pos) && isPlausiblePrinterTable(pos + 80)) {
       const penColorPalette = {};
       const penWidths = {};
@@ -4129,7 +4363,7 @@ function parseEntityByClass(r, className, version, nextId, ctx) {
   const gLayer = hdr.gLayer & 0x0f;
   const layer = hdr.layer & 0x0f;
   const penWidthRaw = hdr.penWidth;
-  const penWidth = mapJwwPenWidth(penWidthRaw, penColor, ctx?.penWidths);
+  const penWidth = mapJwwPenWidth(penWidthRaw, penColor, ctx?.penWidths, Boolean(ctx?.is100thMmMode));
 
   const baseProps = {
     id: `E-${String(nextId).padStart(4, '0')}`,
@@ -4260,6 +4494,10 @@ function parseEntityByClass(r, className, version, nextId, ctx) {
       }
     }
 
+    const isBold = mojiShu >= 20000;
+    const isItalic = (mojiShu % 20000) >= 10000;
+    const baseMojiShu = mojiShu % 10000;
+
     return {
       ...baseProps,
       type: 'text',
@@ -4268,6 +4506,9 @@ function parseEntityByClass(r, className, version, nextId, ctx) {
       x2,
       y2,
       mojiShu,
+      baseMojiShu,
+      isBold,
+      isItalic,
       sizeX: sizeX || 3.5,
       sizeY: sizeY || 3.5,
       fontSize: sizeY || 3.5,
@@ -4337,11 +4578,13 @@ function parseEntityByClass(r, className, version, nextId, ctx) {
     }
 
     // Standard 3- or 4-vertex polygon solid
+    // Official Win JWW file order is: m_start (p1), m_end (p4), m_DPoint2 (p2), m_DPoint3 (p3)
+    // Map to perimeter order: [m_start, m_DPoint2, m_DPoint3, m_end]
     const rawPts = [
       { x: p1x, y: p1y },
-      { x: p2x, y: p2y },
       { x: p3x, y: p3y },
-      { x: p4x, y: p4y }
+      { x: p4x, y: p4y },
+      { x: p2x, y: p2y }
     ];
     // Collapse duplicate trailing vertex for triangles (p3 == p4)
     const points = [rawPts[0]];
@@ -4578,6 +4821,17 @@ function readMfcEntityList(r, archiveState, version, ctx, idCounter) {
       const classIdx = tagWord & 0x7fff;
       className = archiveState.tagToClassName.get(classIdx);
       archiveState.nextTagIndex += 1;
+    } else if (
+      tagWord > 0 &&
+      tagWord < 0x7fff &&
+      tagWord < archiveState.nextTagIndex &&
+      (r.remaining() < 2 || (() => {
+        const nextW = r.view.getUint16(r.offset, true);
+        return nextW === 0x0000 || nextW === 0xffff || nextW === 0x7fff || (nextW & 0x8000) !== 0;
+      })())
+    ) {
+      // Valid MFC CArchive object back-reference (no payload follows)
+      continue;
     } else {
       // Unexpected tag: attempt to resync to next known class tag
       const nextClassPos = findFirstClassTagOffset(r.bytes, r.offset - 2);
@@ -4591,6 +4845,13 @@ function readMfcEntityList(r, archiveState, version, ctx, idCounter) {
     }
 
     if (!className) {
+      const nextClassPos = findFirstClassTagOffset(r.bytes, r.offset);
+      if (nextClassPos !== -1 && nextClassPos > r.offset) {
+        ctx.warnings.push(`未解決のMFCクラス参照(tag=0x${tagWord.toString(16)})を検出し再同期しました`);
+        r.offset = nextClassPos;
+        i--;
+        continue;
+      }
       ctx.warnings.push(`未解決のMFCクラス参照(tag=0x${tagWord.toString(16)})`);
       break;
     }
@@ -4602,7 +4863,8 @@ function readMfcEntityList(r, archiveState, version, ctx, idCounter) {
         const blockNum = r.readU32();
         const _bReffered = r.readU32();
         const _time = r.readU32();
-        const name = r.readCString();
+        const rawName = r.readCString();
+        const name = rawName.replace(/@@SfigorgFlag@@\d+$/, '');
         const childEntities = readMfcEntityList(r, archiveState, version, ctx, idCounter);
         const id = `blk_${blockNum}`;
         ctx.blockDefs[id] = {
@@ -4696,7 +4958,12 @@ function parseJwwBinary(arrayBuffer) {
   }
 
   const version = r.readU32();
-  const memo = r.readCString();
+  const memoRaw = r.readCStringRaw();
+  let memo = memoRaw.bytes.length === 0
+    ? ''
+    : memoRaw.isUtf16
+      ? (textDecoderUtf16Le ? textDecoderUtf16Le.decode(memoRaw.bytes) : '')
+      : decodeStringBytes(memoRaw.bytes, false);
   const zumenCode = r.remaining() >= 4 ? r.readU32() : 3;
   const paperSize = JWW_PAPER_CODES[zumenCode]?.name || 'A3';
   const activeGroup = r.remaining() >= 4 ? Math.min(15, r.readU32()) : 0;
@@ -4715,7 +4982,7 @@ function parseJwwBinary(arrayBuffer) {
         index: l,
         hex: l.toString(16).toUpperCase(),
         name: `レイヤ${l.toString(16).toUpperCase()}`,
-        state: lState <= 3 ? lState : 2,
+        state: lState === 3 ? 2 : (lState <= 2 ? lState : 2),
         protect: lProtect
       });
     }
@@ -4723,7 +4990,7 @@ function parseJwwBinary(arrayBuffer) {
       index: g,
       hex: g.toString(16).toUpperCase(),
       name: `グループ${g.toString(16).toUpperCase()}`,
-      state: state <= 3 ? state : 2,
+      state: state === 3 ? 2 : (state <= 2 ? state : 2),
       activeLayer,
       scale: scale > 0 && Number.isFinite(scale) ? scale : 100,
       protect,
@@ -4733,6 +5000,7 @@ function parseJwwBinary(arrayBuffer) {
 
   let penColorPalette = null;
   let penWidths = null;
+  let is100thMmMode = false;
   const warnings = [];
   const blockDefs = {};
   const missingImages = [];
@@ -4760,6 +5028,7 @@ function parseJwwBinary(arrayBuffer) {
             const palObj = JSON.parse(r.readCString(false));
             if (palObj.penColorPalette) penColorPalette = palObj.penColorPalette;
             if (palObj.penWidths) penWidths = palObj.penWidths;
+            if (palObj.is100thMmMode) is100thMmMode = true;
           } catch {
             // Ignore malformed palette block
           }
@@ -4771,27 +5040,57 @@ function parseJwwBinary(arrayBuffer) {
       // External Windows Jw_cad file: prefer Shift-JIS decoding!
       r.offset = savePos;
       r.preferSjis = true;
+      if (!memoRaw.isUtf16 && memoRaw.bytes.length > 0) {
+        memo = decodeStringBytes(memoRaw.bytes, true);
+      }
 
-      const firstTagOffset = findFirstClassTagOffset(r.bytes, r.offset);
-      if (firstTagOffset >= 2) {
-        // Check if 32-bit count (0xFFFF + DWORD) precedes the first class tag
-        let entityListOffset = firstTagOffset - 2;
-        if (
-          firstTagOffset >= 6 &&
-          r.bytes[firstTagOffset - 6] === 0xff &&
-          r.bytes[firstTagOffset - 5] === 0xff
-        ) {
-          entityListOffset = firstTagOffset - 6;
+      let headerParsed = false;
+      if (version >= 230) {
+        try {
+          const headInfo = parseWinJwwHeader(r, version, layerGroups);
+          penColorPalette = headInfo.penColorPalette;
+          penWidths = headInfo.penWidths;
+          is100thMmMode = headInfo.is100thMmMode;
+          if (isValidEntityListStart(r, r.offset, savePos)) {
+            headerParsed = true;
+          } else {
+            // Header layout differed (e.g. v8.25a+ / 3rd-party extra fields);
+            // keep already-extracted layer names & pen tables, fall back to class tag scan
+            r.offset = savePos;
+          }
+        } catch {
+          // Restore offset and fall back to signature scan if header is truncated/non-standard
+          r.offset = savePos;
         }
+      }
 
-        // Extract screen/printer pen color & width tables from header
-        const extracted = extractWinJwwPenTables(r, savePos, entityListOffset);
-        if (extracted) {
-          penColorPalette = extracted.penColorPalette;
-          penWidths = extracted.penWidths;
+      if (!headerParsed) {
+        const firstTagOffset = findFirstClassTagOffset(r.bytes, savePos);
+        if (firstTagOffset >= 2) {
+          // Check if 32-bit count (0xFFFF + plausible DWORD >= 0xFFFF) precedes the first class tag
+          let entityListOffset = firstTagOffset - 2;
+          if (
+            firstTagOffset >= 6 &&
+            r.bytes[firstTagOffset - 6] === 0xff &&
+            r.bytes[firstTagOffset - 5] === 0xff
+          ) {
+            const count32 = r.view.getUint32(firstTagOffset - 4, true);
+            if (count32 >= 0xffff && count32 <= 500000) {
+              entityListOffset = firstTagOffset - 6;
+            }
+          }
+
+          // Extract screen/printer pen color & width tables from header if not already extracted
+          if (!penColorPalette) {
+            const extracted = extractWinJwwPenTables(r, savePos, entityListOffset);
+            if (extracted) {
+              penColorPalette = extracted.penColorPalette;
+              penWidths = extracted.penWidths;
+            }
+          }
+
+          r.offset = entityListOffset;
         }
-
-        r.offset = entityListOffset;
       }
     }
   }
@@ -4800,7 +5099,7 @@ function parseJwwBinary(arrayBuffer) {
     tagToClassName: new Map(),
     nextTagIndex: 1
   };
-  const ctx = { penColorPalette, penWidths, warnings, blockDefs };
+  const ctx = { penColorPalette, penWidths, is100thMmMode, warnings, blockDefs };
   const idCounter = { next: 1 };
 
   // 1. Main entity list
@@ -4858,6 +5157,7 @@ function parseJwwBinary(arrayBuffer) {
     blockDefs,
     penColorPalette,
     penWidths,
+    is100thMmMode,
     warnings,
     missingImages
   };
@@ -7703,6 +8003,42 @@ const JWCAD_LINE_STYLES = {
 };
 
 /**
+ * Ensure a palette hex color has visible contrast against the active canvas background
+ * (e.g. Windows Jw_cad default white-background Pen 2 = #000000 on dark #000000 canvas).
+ */
+function ensureContrastForBg(hex, bgTheme = 'dark') {
+  if (typeof hex !== 'string') return hex;
+  const clean = hex.trim().replace(/^#/, '');
+  if (clean.length !== 6) return hex;
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  if (!Number.isFinite(r) || !Number.isFinite(g) || !Number.isFinite(b)) return hex;
+  const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+  if (bgTheme === 'light') {
+    if (r > 235 && g > 235 && b > 235) return '#111827';
+    if (lum > 235) {
+      const f = 0.45;
+      const nr = Math.round(r * f).toString(16).padStart(2, '0');
+      const ng = Math.round(g * f).toString(16).padStart(2, '0');
+      const nb = Math.round(b * f).toString(16).padStart(2, '0');
+      return `#${nr}${ng}${nb}`;
+    }
+    return hex;
+  }
+  // Dark / Navy canvas background
+  if (r < 42 && g < 42 && b < 42) return '#ffffff';
+  if (lum < 48) {
+    const lift = 90;
+    const nr = Math.min(255, r + lift).toString(16).padStart(2, '0');
+    const ng = Math.min(255, g + lift).toString(16).padStart(2, '0');
+    const nb = Math.min(255, b + lift).toString(16).padStart(2, '0');
+    return `#${nr}${ng}${nb}`;
+  }
+  return hex;
+}
+
+/**
  * Resolve entity stroke/fill color honoring customColor (#rrggbb), docPalette (Win JWW header),
  * and the expanded JWCAD_PEN_COLORS palette without ever washing out Win JWW colors.
  */
@@ -7712,9 +8048,9 @@ function getPenColorCss(penColor, bgTheme = 'dark', customColor = null, docPalet
   }
   if (docPalette && penColor != null && docPalette[penColor]) {
     const p = docPalette[penColor];
-    if (typeof p === 'string') return p;
+    if (typeof p === 'string') return ensureContrastForBg(p, bgTheme);
     const chosen = bgTheme === 'light' ? (p.light || p.dark) : (p.dark || p.light);
-    if (chosen) return chosen;
+    if (chosen) return ensureContrastForBg(chosen, bgTheme);
   }
   const entry = JWCAD_PEN_COLORS[penColor] || JWCAD_PEN_COLORS[2];
   return bgTheme === 'light' ? entry.light : entry.dark;
@@ -10532,7 +10868,7 @@ class JwCadWebApp {
       const lyr = grp?.layers?.[l];
       if (!grp || !lyr) return true;
       if (editableOnly) {
-        return grp.state === 2 && lyr.state === 2;
+        return grp.state >= 2 && lyr.state >= 2;
       }
       return grp.state >= 1 && lyr.state >= 1;
     });
@@ -10632,7 +10968,7 @@ class JwCadWebApp {
       this.camera = {
         x: (minX + maxX) / 2,
         y: (minY + maxY) / 2,
-        zoom: Math.max(0.05, Math.min(20, zoom))
+        zoom: Math.max(0.0005, Math.min(20, zoom))
       };
     }
     this.updateZoomDisplay();
@@ -15340,6 +15676,7 @@ class JwCadWebApp {
       } else {
         this.pushUndoState();
         this.doc = finalDoc;
+        this.syncActiveTabState();
         this.selectedIds.clear();
         this.resetCommandState();
         this.markSpatialIndexDirty();
@@ -15350,10 +15687,14 @@ class JwCadWebApp {
         this.updateMissingImagesBanner();
         this.zoomExtents();
       }
+      if (Array.isArray(finalDoc.warnings) && finalDoc.warnings.length > 0) {
+        console.warn('[JWW/CAD Import Warnings]', finalDoc.warnings);
+      }
       this.updateStatusBar(
         `${this.doc.format || 'CAD'}ファイル「${file.name}」(${arrayBuf.byteLength.toLocaleString()} bytes, ${this.doc.entities.length}要素) を読み込みました`
       );
     } catch (err) {
+      console.error('[CAD File Load Error]', err);
       this.updateStatusBar(`ファイル読込エラー: ${err.message}`);
     }
   }
