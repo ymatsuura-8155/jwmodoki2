@@ -1753,6 +1753,9 @@ textarea {
               <option value="A3" selected>A3 (297×420mm)</option>
               <option value="A2">A2 (420×594mm)</option>
               <option value="A1">A1 (594×841mm)</option>
+              <option value="A0">A0 (841×1189mm)</option>
+              <option value="B4">B4 (257×364mm)</option>
+              <option value="B5">B5 (182×257mm)</option>
             </select>
           </div>
           <div class="jw-prop-row">
@@ -1765,7 +1768,8 @@ textarea {
           <div class="jw-prop-row">
             <label>出力縮尺</label>
             <select id="printScale" class="jw-input">
-              <option value="fit" selected>用紙にフィット (自動調整)</option>
+              <option value="fit" selected>用紙にフィット (JW用紙枠優先)</option>
+              <option value="paper">JW用紙枠そのまま (原寸枠)</option>
               <option value="1">1:1 (原寸)</option>
               <option value="5">1:5</option>
               <option value="10">1:10</option>
@@ -3170,8 +3174,51 @@ try {
 }
 
 /**
+ * Determine if a JWW pen-width table uses 1/100mm units.
+ */
+function isJwwTable100thMm(penWidthsTable, is100thMmMode = false) {
+  if (is100thMmMode) return true;
+  if (!penWidthsTable) return false;
+  for (const val of Object.values(penWidthsTable)) {
+    if (Number(val) > 16) return true;
+  }
+  return false;
+}
+
+/**
+ * Convert raw JWW penWidth (1/100mm or printer dot units) to physical millimeters.
+ */
+function jwwPenWidthToMm(rawWidth, penColor, penWidthsTable, is100thMmMode = false) {
+  let w = Number(rawWidth) || 0;
+  if (w === 0 && penWidthsTable) {
+    const fromTable = penWidthsTable[penColor];
+    if (typeof fromTable === 'number' && fromTable > 0) {
+      w = fromTable;
+    }
+  }
+  if (w <= 0) return 0.17; // JW-CAD standard plan line (~0.48pt)
+  const use100th = isJwwTable100thMm(penWidthsTable, is100thMmMode) || w > 16;
+  if (use100th) {
+    // JWW 1/100mm mode (e.g. 8=0.08mm, 13=0.13mm, 18=0.18mm, 25=0.25mm, 35=0.35mm)
+    return Math.max(0.05, Math.min(2.0, w / 100));
+  }
+  // Classic JWW printer dot units (1..16):
+  // If table max <= 5, 1 unit ≈ 0.0847mm (0.24pt @ 300dpi -> 1=0.24pt, 2=0.48pt, 3=0.72pt, 4=0.96pt).
+  // If table max is 6..16, 1 unit ≈ 0.0423mm (0.12pt @ 600dpi -> 3=0.36pt, 4=0.48pt, 6=0.72pt, 8=0.96pt).
+  let maxTableW = w;
+  if (penWidthsTable) {
+    for (const val of Object.values(penWidthsTable)) {
+      const nv = Number(val);
+      if (Number.isFinite(nv) && nv > maxTableW) maxTableW = nv;
+    }
+  }
+  const unitMm = maxTableW > 5 ? 0.04233 : 0.08467;
+  return Math.max(0.05, Math.min(2.0, w * unitMm));
+}
+
+/**
  * Convert raw JWW penWidth (1/100mm or width index) to visual stroke width
- * without collapsing distinct thicknesses.
+ * without collapsing distinct thicknesses or exploding 1/100mm values <= 16.
  */
 function mapJwwPenWidth(rawWidth, penColor, penWidthsTable, is100thMmMode = false) {
   let w = Number(rawWidth) || 0;
@@ -3182,9 +3229,10 @@ function mapJwwPenWidth(rawWidth, penColor, penWidthsTable, is100thMmMode = fals
     }
   }
   if (w <= 0) return 1;
-  if (!is100thMmMode && w <= 16) return w; // Small index or logical px (1..16) roundtrips identically
-  // JWW 1/100mm mode (e.g. 13=0.13mm, 18=0.18mm, 25=0.25mm, 35=0.35mm, 50=0.50mm, 70=0.70mm, 100=1.00mm)
-  return Math.max(0.5, Math.round((w / 25) * 10) / 10);
+  const use100th = isJwwTable100thMm(penWidthsTable, is100thMmMode) || w > 16;
+  if (!use100th && w <= 5) return w; // Small classic index (1..5)
+  const mm = jwwPenWidthToMm(rawWidth, penColor, penWidthsTable, is100thMmMode);
+  return Math.max(0.5, Math.round((mm / 0.25) * 10) / 10);
 }
 
 /**
@@ -4131,7 +4179,16 @@ function parseWinJwwHeader(r, version, layerGroups) {
   // Printer origin (2 doubles), printer scale (1 double), rot/base (1 DWORD),
   // grid mode (1 DWORD), grid min/x/y/origin (5 doubles)
   // = 8*8 + 2*4 = 72 bytes
-  r.readBytes(72);
+  const prtOriginX = r.readF64();
+  const prtOriginY = r.readF64();
+  const prtBairitsu = r.readF64();
+  const prtSet = r.readU32();
+  r.readBytes(44); // grid mode (4) + 5 doubles (40)
+  const printerOrigin = {
+    x: Number.isFinite(prtOriginX) ? prtOriginX : 0,
+    y: Number.isFinite(prtOriginY) ? prtOriginY : 0
+  };
+  const printerScale = Number.isFinite(prtBairitsu) && prtBairitsu > 0 ? prtBairitsu : 1.0;
 
   // Layer names: m_aStrLayName[16][16] (Shift-JIS)
   for (let g = 0; g < 16; g++) {
@@ -4185,10 +4242,14 @@ function parseWinJwwHeader(r, version, layerGroups) {
   // Printer pen table m_PrtPen[0..9]: 10 * (DWORD colorRef, DWORD width, double dotRadius) = 160 bytes
   const prtCols = new Uint32Array(10);
   const prtWids = new Uint32Array(10);
+  const prtDotRadii = {};
   for (let i = 0; i <= 9; i++) {
     prtCols[i] = r.readU32();
     prtWids[i] = r.readU32();
-    r.readF64(); // m_adPrtTenHankei
+    const dotR = r.readF64(); // m_adPrtTenHankei
+    if (i >= 1 && Number.isFinite(dotR) && dotR >= 0 && dotR <= 50) {
+      prtDotRadii[i] = dotR;
+    }
   }
 
   const penColorPalette = {};
@@ -4210,6 +4271,8 @@ function parseWinJwwHeader(r, version, layerGroups) {
   // Total = 144 bytes
   r.readBytes(144);
 
+  const lineStyles = {};
+
   // SXF extended colors & line types (v420+)
   if (version >= 420) {
     const sxfScrCols = new Uint32Array(257);
@@ -4222,7 +4285,7 @@ function parseWinJwwHeader(r, version, layerGroups) {
       r.readCString(true); // m_astrUDColorName[n]
       const prtCol = r.readU32();
       const prtWid = r.readU32();
-      r.readF64(); // m_adPrtTenHankei
+      const sxfDotR = r.readF64(); // m_adPrtTenHankei
       const colIdx = n + 100; // SXCOL_EXT = 100
       penColorPalette[colIdx] = {
         dark: bgrColorRefToHex(sxfScrCols[n]),
@@ -4231,14 +4294,26 @@ function parseWinJwwHeader(r, version, layerGroups) {
       if (prtWid > 0 || sxfScrWids[n] > 0) {
         penWidths[colIdx] = prtWid > 0 ? prtWid : sxfScrWids[n];
       }
+      if (Number.isFinite(sxfDotR) && sxfDotR >= 0 && sxfDotR <= 50) {
+        prtDotRadii[colIdx] = sxfDotR;
+      }
     }
 
     // SXF extended line types: 33 * (4 DWORDs = 16B) = 528 bytes
     r.readBytes(33 * 16);
     for (let n = 0; n <= 32; n++) {
-      r.readCString(true); // m_astrUDLTypeName[n]
-      r.readU32(); // m_anUDLTypeSegment[n]
-      r.readBytes(10 * 8); // m_aadUDLTypePitch[n][1..10]
+      const ltypeName = r.readCString(true); // m_astrUDLTypeName[n]
+      const segCount = r.readU32(); // m_anUDLTypeSegment[n]
+      const pitches = [];
+      for (let k = 0; k < 10; k++) {
+        pitches.push(r.readF64()); // m_aadUDLTypePitch[n][1..10]
+      }
+      if (segCount >= 2 && segCount <= 10) {
+        const dashMm = pitches.slice(0, segCount).filter((v) => Number.isFinite(v) && v > 0);
+        if (dashMm.length >= 2) {
+          lineStyles[100 + n] = { name: ltypeName || `SXF線種${n}`, dashMm };
+        }
+      }
     }
   }
 
@@ -4252,8 +4327,13 @@ function parseWinJwwHeader(r, version, layerGroups) {
   return {
     penColorPalette,
     penWidths,
+    prtDotRadii,
+    lineStyles,
+    printerOrigin,
+    printerScale,
+    printerSet: prtSet,
     maxDrawWid,
-    is100thMmMode: maxDrawWid === -101
+    is100thMmMode: maxDrawWid === -101 || isJwwTable100thMm(penWidths, false)
   };
 }
 
@@ -4303,18 +4383,28 @@ function extractWinJwwPenTables(r, startPos, endPos) {
     if (isPlausibleScreenTable(pos) && isPlausiblePrinterTable(pos + 80)) {
       const penColorPalette = {};
       const penWidths = {};
+      const prtDotRadii = {};
       for (let i = 1; i <= 9; i++) {
         const scrCol = r.view.getUint32(pos + i * 8, true);
         const scrWid = r.view.getUint32(pos + i * 8 + 4, true);
         const prtCol = r.view.getUint32(pos + 80 + i * 16, true);
         const prtWid = r.view.getUint32(pos + 80 + i * 16 + 4, true);
+        const dotR = r.view.getFloat64(pos + 80 + i * 16 + 8, true);
         penColorPalette[i] = {
           dark: bgrColorRefToHex(scrCol),
           light: bgrColorRefToHex(prtCol)
         };
         penWidths[i] = prtWid > 0 ? prtWid : (scrWid > 0 ? scrWid : 1);
+        if (Number.isFinite(dotR) && dotR >= 0 && dotR <= 50) {
+          prtDotRadii[i] = dotR;
+        }
       }
-      return { penColorPalette, penWidths };
+      return {
+        penColorPalette,
+        penWidths,
+        prtDotRadii,
+        is100thMmMode: isJwwTable100thMm(penWidths, false)
+      };
     }
   }
   return null;
@@ -4364,6 +4454,7 @@ function parseEntityByClass(r, className, version, nextId, ctx) {
   const layer = hdr.layer & 0x0f;
   const penWidthRaw = hdr.penWidth;
   const penWidth = mapJwwPenWidth(penWidthRaw, penColor, ctx?.penWidths, Boolean(ctx?.is100thMmMode));
+  const penWidthMm = jwwPenWidthToMm(penWidthRaw, penColor, ctx?.penWidths, Boolean(ctx?.is100thMmMode));
 
   const baseProps = {
     id: `E-${String(nextId).padStart(4, '0')}`,
@@ -4372,6 +4463,7 @@ function parseEntityByClass(r, className, version, nextId, ctx) {
     penColor,
     penWidth,
     penWidthRaw,
+    penWidthMm,
     layer,
     gLayer,
     layerGroup: gLayer,
@@ -4642,6 +4734,8 @@ function parseEntityByClass(r, className, version, nextId, ctx) {
     let rVal = undefined;
     let customColor = null;
 
+    let extLine1 = null;
+    let extLine2 = null;
     // Parse v420+ SXF sub-entities (m_bSxfMode + m_SenHo1/2 + m_Ten1/2 + m_TenHo1/2)
     if (version >= 420 && r.remaining() >= 234) {
       const saveOff = r.offset;
@@ -4664,11 +4758,19 @@ function parseEntityByClass(r, className, version, nextId, ctx) {
         // m_SenHo1
         r.readCDataHeader(version);
         const ho1x1 = r.readF64(); const ho1y1 = r.readF64();
-        const _ho1x2 = r.readF64(); const _ho1y2 = r.readF64();
+        const ho1x2 = r.readF64(); const ho1y2 = r.readF64();
         // m_SenHo2
         r.readCDataHeader(version);
         const ho2x1 = r.readF64(); const ho2y1 = r.readF64();
-        const _ho2x2 = r.readF64(); const _ho2y2 = r.readF64();
+        const ho2x2 = r.readF64(); const ho2y2 = r.readF64();
+        if (Number.isFinite(ho1x1) && Number.isFinite(ho1y1) && Number.isFinite(ho1x2) && Number.isFinite(ho1y2) &&
+            Math.hypot(ho1x2 - ho1x1, ho1y2 - ho1y1) > 1e-6) {
+          extLine1 = { x1: ho1x1, y1: ho1y1, x2: ho1x2, y2: ho1y2 };
+        }
+        if (Number.isFinite(ho2x1) && Number.isFinite(ho2y1) && Number.isFinite(ho2x2) && Number.isFinite(ho2y2) &&
+            Math.hypot(ho2x2 - ho2x1, ho2y2 - ho2y1) > 1e-6) {
+          extLine2 = { x1: ho2x1, y1: ho2y1, x2: ho2x2, y2: ho2y2 };
+        }
         // m_Ten1, m_Ten2, m_TenHo1, m_TenHo2
         const readInlineTen = () => {
           const th = r.readCDataHeader(version);
@@ -4745,6 +4847,8 @@ function parseEntityByClass(r, className, version, nextId, ctx) {
       spacing,
       mx2,
       my2,
+      ...(extLine1 ? { extLine1 } : {}),
+      ...(extLine2 ? { extLine2 } : {}),
       ...(customColor ? { customColor } : {})
     };
   }
@@ -5000,6 +5104,11 @@ function parseJwwBinary(arrayBuffer) {
 
   let penColorPalette = null;
   let penWidths = null;
+  let prtDotRadii = null;
+  let lineStyles = null;
+  let printerOrigin = { x: 0, y: 0 };
+  let printerScale = 1.0;
+  let printerSet = 0;
   let is100thMmMode = false;
   const warnings = [];
   const blockDefs = {};
@@ -5050,6 +5159,11 @@ function parseJwwBinary(arrayBuffer) {
           const headInfo = parseWinJwwHeader(r, version, layerGroups);
           penColorPalette = headInfo.penColorPalette;
           penWidths = headInfo.penWidths;
+          prtDotRadii = headInfo.prtDotRadii || null;
+          lineStyles = headInfo.lineStyles || null;
+          if (headInfo.printerOrigin) printerOrigin = headInfo.printerOrigin;
+          if (headInfo.printerScale) printerScale = headInfo.printerScale;
+          if (headInfo.printerSet != null) printerSet = headInfo.printerSet;
           is100thMmMode = headInfo.is100thMmMode;
           if (isValidEntityListStart(r, r.offset, savePos)) {
             headerParsed = true;
@@ -5086,6 +5200,8 @@ function parseJwwBinary(arrayBuffer) {
             if (extracted) {
               penColorPalette = extracted.penColorPalette;
               penWidths = extracted.penWidths;
+              prtDotRadii = extracted.prtDotRadii || null;
+              if (extracted.is100thMmMode) is100thMmMode = true;
             }
           }
 
@@ -5157,6 +5273,11 @@ function parseJwwBinary(arrayBuffer) {
     blockDefs,
     penColorPalette,
     penWidths,
+    prtDotRadii,
+    lineStyles,
+    printerOrigin,
+    printerScale,
+    printerSet,
     is100thMmMode,
     warnings,
     missingImages
@@ -5172,8 +5293,8 @@ function parseJwwBinary(arrayBuffer) {
  */
 
 const SXF_PREDEFINED_COLORS = {
-  black: { penColor: 2, hex: '#111827' },
-  red: { penColor: 10, hex: '#ff3333' },
+  black: { penColor: 2, hex: '#000000' },
+  red: { penColor: 10, hex: '#ff0000' },
   green: { penColor: 3, hex: '#00ff44' },
   blue: { penColor: 6, hex: '#5599ff' },
   yellow: { penColor: 4, hex: '#ffff00' },
@@ -5575,7 +5696,7 @@ function parseSxfSfc(arrayBufferOrString, filename = 'drawing.sfc') {
       const widthMm = sxfNum(args[0], 0.25);
       const raw = Math.max(1, Math.round(widthMm * 100));
       const visual = Math.max(0.5, Math.round((raw / 25) * 10) / 10);
-      sxfWidths.push({ penWidth: visual, penWidthRaw: raw });
+      sxfWidths.push({ penWidth: visual, penWidthRaw: raw, penWidthMm: widthMm });
     }
   }
 
@@ -5606,7 +5727,7 @@ function parseSxfSfc(arrayBufferOrString, filename = 'drawing.sfc') {
   const resolveWidth = (widthCode) => {
     const idx = Math.round(sxfNum(widthCode, 1));
     if (idx >= 1 && idx < sxfWidths.length && sxfWidths[idx]) return sxfWidths[idx];
-    return { penWidth: 1, penWidthRaw: 25 };
+    return { penWidth: 1, penWidthRaw: 25, penWidthMm: 0.25 };
   };
 
   const entities = [];
@@ -5615,7 +5736,7 @@ function parseSxfSfc(arrayBufferOrString, filename = 'drawing.sfc') {
     const { gLayer, layer } = resolveLayer(layerCode);
     const { penColor, customColor } = resolveColor(colorCode);
     const penStyle = resolveFont(fontCode);
-    const { penWidth, penWidthRaw } = resolveWidth(widthCode);
+    const { penWidth, penWidthRaw, penWidthMm } = resolveWidth(widthCode);
     return {
       id: `S-${String(nextId++).padStart(4, '0')}`,
       lGroup: 0,
@@ -5627,6 +5748,7 @@ function parseSxfSfc(arrayBufferOrString, filename = 'drawing.sfc') {
       penStyle,
       penWidth,
       penWidthRaw,
+      penWidthMm,
       sFlg: 0
     };
   };
@@ -7988,18 +8110,65 @@ const JWCAD_PEN_COLORS = {
 };
 
 /**
- * Authentic Jw_cad Standard Line Styles (線種1〜線種9)
+ * Standard SXF Predefined Colors (JWW v420+ penColor 101..116)
+ * Used as fallback when a JWW file uses SXF color indices without an extracted header table.
+ */
+const JWCAD_SXF_DEFAULT_COLORS = {
+  100: { dark: '#ffffff', light: '#000000' },
+  101: { dark: '#ffffff', light: '#000000' }, // black
+  102: { dark: '#ff0000', light: '#ff0000' }, // red
+  103: { dark: '#00ff00', light: '#008000' }, // green
+  104: { dark: '#0080ff', light: '#0000ff' }, // blue
+  105: { dark: '#ffff00', light: '#c08000' }, // yellow
+  106: { dark: '#ff00ff', light: '#ff00ff' }, // magenta
+  107: { dark: '#00ffff', light: '#008080' }, // cyan
+  108: { dark: '#ffffff', light: '#000000' }, // white (black on white paper)
+  109: { dark: '#ff40a0', light: '#c00080' }, // deeppink
+  110: { dark: '#c08040', light: '#804000' }, // brown
+  111: { dark: '#ff8000', light: '#ff8000' }, // orange
+  112: { dark: '#80ff00', light: '#408000' }, // lightgreen
+  113: { dark: '#c060ff', light: '#8000c0' }, // purple
+  114: { dark: '#808080', light: '#808080' }, // gray
+  115: { dark: '#606060', light: '#404040' }, // darkgray
+  116: { dark: '#c0c0c0', light: '#a0a0a0' }  // lightgray
+};
+
+/**
+ * Authentic Jw_cad Standard Line Styles (線種1〜線種9 + 倍長16〜19 + SXF 101〜116)
+ * dash: screen-px pattern; dashMm: physical paper-mm pattern for vector PDF export
  */
 const JWCAD_LINE_STYLES = {
-  1: { name: '実線', dash: [] },
-  2: { name: '点線1 (細)', dash: [4, 3] },
-  3: { name: '点線2 (粗)', dash: [8, 5] },
-  4: { name: '点線3 (極細)', dash: [2, 2] },
-  5: { name: '一点鎖線1', dash: [14, 4, 3, 4] },
-  6: { name: '一点鎖線2', dash: [22, 5, 4, 5] },
-  7: { name: '二点鎖線1', dash: [16, 4, 3, 4, 3, 4] },
-  8: { name: '二点鎖線2', dash: [24, 4, 3, 4, 3, 4] },
-  9: { name: '補助線種', dash: [3, 3] }
+  1: { name: '実線', dash: [], dashMm: [] },
+  2: { name: '点線1 (細)', dash: [4, 3], dashMm: [2.0, 1.5] },
+  3: { name: '点線2 (粗)', dash: [8, 5], dashMm: [4.0, 2.0] },
+  4: { name: '点線3 (極細)', dash: [2, 2], dashMm: [1.0, 1.0] },
+  5: { name: '一点鎖線1', dash: [14, 4, 3, 4], dashMm: [8.0, 1.5, 1.5, 1.5] },
+  6: { name: '一点鎖線2', dash: [22, 5, 4, 5], dashMm: [12.0, 2.0, 2.0, 2.0] },
+  7: { name: '二点鎖線1', dash: [16, 4, 3, 4, 3, 4], dashMm: [8.0, 1.5, 1.5, 1.5, 1.5, 1.5] },
+  8: { name: '二点鎖線2', dash: [24, 4, 3, 4, 3, 4], dashMm: [12.0, 2.0, 2.0, 2.0, 2.0, 2.0] },
+  9: { name: '補助線種', dash: [3, 3], dashMm: [1.5, 1.5] },
+  16: { name: '倍長破線', dash: [10, 5], dashMm: [4.0, 2.0] },
+  17: { name: '倍長一点鎖線', dash: [24, 5, 4, 5], dashMm: [14.0, 2.5, 2.5, 2.5] },
+  18: { name: '倍長二点鎖線', dash: [24, 5, 4, 5, 4, 5], dashMm: [14.0, 2.5, 2.5, 2.5, 2.5, 2.5] },
+  19: { name: '倍長点線', dash: [4, 4], dashMm: [2.0, 2.0] },
+  // SXF Ver3.1 standard line types (JWW v420+ penStyle = 100 + n)
+  100: { name: 'SXF実線', dash: [], dashMm: [] },
+  101: { name: 'SXF実線', dash: [], dashMm: [] },
+  102: { name: 'SXF破線', dash: [6, 3], dashMm: [3.0, 1.5] },
+  103: { name: 'SXF粗破線', dash: [10, 5], dashMm: [6.0, 3.0] },
+  104: { name: 'SXF一点鎖線', dash: [14, 4, 3, 4], dashMm: [8.0, 1.5, 1.5, 1.5] },
+  105: { name: 'SXF二点鎖線', dash: [16, 4, 3, 4, 3, 4], dashMm: [8.0, 1.5, 1.5, 1.5, 1.5, 1.5] },
+  106: { name: 'SXF三点鎖線', dash: [16, 3, 2, 3, 2, 3, 2, 3], dashMm: [8.0, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5, 1.5] },
+  107: { name: 'SXF点線', dash: [2, 3], dashMm: [1.0, 1.5] },
+  108: { name: 'SXF一点短鎖線', dash: [20, 4, 4, 4], dashMm: [12.0, 2.0, 2.0, 2.0] },
+  109: { name: 'SXF二点短鎖線', dash: [20, 4, 4, 4, 4, 4], dashMm: [12.0, 2.0, 2.0, 2.0, 2.0, 2.0] },
+  110: { name: 'SXF破線2', dash: [8, 4], dashMm: [4.0, 2.0] },
+  111: { name: 'SXF一点鎖線2', dash: [18, 4, 3, 4], dashMm: [10.0, 2.0, 2.0, 2.0] },
+  112: { name: 'SXF二点鎖線2', dash: [18, 4, 3, 4, 3, 4], dashMm: [10.0, 2.0, 2.0, 2.0, 2.0, 2.0] },
+  113: { name: 'SXF点線2', dash: [3, 3], dashMm: [1.5, 1.5] },
+  114: { name: 'SXF破線3', dash: [5, 3], dashMm: [2.5, 1.5] },
+  115: { name: 'SXF一点鎖線3', dash: [12, 3, 2, 3], dashMm: [6.0, 1.5, 1.5, 1.5] },
+  116: { name: 'SXF二点鎖線3', dash: [12, 3, 2, 3, 2, 3], dashMm: [6.0, 1.5, 1.5, 1.5, 1.5, 1.5] }
 };
 
 /**
@@ -8052,14 +8221,23 @@ function getPenColorCss(penColor, bgTheme = 'dark', customColor = null, docPalet
     const chosen = bgTheme === 'light' ? (p.light || p.dark) : (p.dark || p.light);
     if (chosen) return ensureContrastForBg(chosen, bgTheme);
   }
+  if (penColor != null && JWCAD_SXF_DEFAULT_COLORS[penColor]) {
+    const sxf = JWCAD_SXF_DEFAULT_COLORS[penColor];
+    return bgTheme === 'light' ? sxf.light : sxf.dark;
+  }
   const entry = JWCAD_PEN_COLORS[penColor] || JWCAD_PEN_COLORS[2];
   return bgTheme === 'light' ? entry.light : entry.dark;
 }
 
-function getLineDashPattern(penStyle, zoom = 1) {
-  const entry = JWCAD_LINE_STYLES[penStyle] || JWCAD_LINE_STYLES[1];
-  const dash = entry.dash;
-  if (!dash || dash.length === 0) return dash;
+function getLineDashPattern(penStyle, zoom = 1, docLineStyles = null) {
+  let dash = null;
+  if (docLineStyles && penStyle != null && docLineStyles[penStyle]?.dashMm?.length >= 2) {
+    dash = docLineStyles[penStyle].dashMm.map((mm) => Math.max(1.5, mm * 2.2));
+  } else {
+    const entry = JWCAD_LINE_STYLES[penStyle] || JWCAD_LINE_STYLES[1];
+    dash = entry.dash;
+  }
+  if (!dash || dash.length === 0) return [];
   // LOD: simplify sub-pixel dashes to solid when zoomed very far out
   if (zoom < 0.08 && dash[0] < 6) return [];
   return dash;
@@ -8184,6 +8362,13 @@ function getTextWorldMetrics(ent) {
       w += (code > 255 ? charW * 1.05 : charW * 0.62) + spacing;
     }
     if (w > maxLineW) maxLineW = w;
+  }
+  // Honor JWW exact (x2, y2) single-line span so bounds never overestimate constrained text
+  if (lines.length === 1 && Number.isFinite(ent.x2) && Number.isFinite(ent.y2)) {
+    const jwwSpan = Math.hypot(ent.x2 - (Number(ent.x) || 0), ent.y2 - (Number(ent.y) || 0));
+    if (jwwSpan > charW * 0.5 && maxLineW > jwwSpan) {
+      maxLineW = jwwSpan;
+    }
   }
 
   const lineH = charH * 1.38;
@@ -8577,7 +8762,7 @@ function renderCadViewport(ctx, state) {
       if (isHighlighted) lw += 0.6;
       const lwBucket = Math.round(lw * 4) / 4; // 0.25px buckets
       const penStyle = ent.penStyle || 1;
-      const dash = getLineDashPattern(penStyle, zoom);
+      const dash = getLineDashPattern(penStyle, zoom, doc?.lineStyles || null);
       const dashKey = dash.length === 0 ? 0 : penStyle;
       let alpha = isViewOnly ? 0.58 : 1.0;
       if (isDimmed) alpha *= 0.22;
@@ -8855,7 +9040,7 @@ function drawSingleEntity(ctx, ent, opts, _blockDepth = 0) {
 
   const baseWidth = computeScreenLineWidth(ent, camera.zoom, doc) + (isHighlighted ? 0.6 : 0);
   ctx.lineWidth = isSelected ? baseWidth + 1.2 : isHovered ? baseWidth + 0.8 : baseWidth;
-  ctx.setLineDash(isPreview ? [5, 3] : getLineDashPattern(ent.penStyle || 1, camera.zoom));
+  ctx.setLineDash(isPreview ? [5, 3] : getLineDashPattern(ent.penStyle || 1, camera.zoom, doc?.lineStyles || null));
 
   const extrudeH = is25DMode ? (Number(ent.extrudeHeight) || (ent.layer === 2 ? 45 : 0)) : 0;
 
@@ -9467,8 +9652,9 @@ function renderLayerPreview(canvas, doc, layerGroupIdx, layerIdx, bgTheme = 'dar
 /**
  * Jw_cad Web v2 - Pure-JS Vector PDF 1.4 Exporter & Browser Print Engine
  * Zero external dependencies. Produces crisp vector PDFs with exact xref byte offsets,
- * cubic Bezier arcs/circles, hatched & solid fills, recursive blocks, raster image XObjects,
- * and anti-aliased Japanese text overlay (FlateDecode + SMask) for 100% viewer compatibility.
+ * Type0 CJK vector Japanese text (/HeiseiKakuGo-W5 + /UniJIS-UTF16-H), JW-CAD paper-frame
+ * layout, faithful printer pen colors & exact line weights/dashes, cubic Bezier arcs/circles,
+ * white knockout boxes behind dimension text, opaque solids, recursive blocks, and raster XObjects.
  */
 
 const PDF_MM_TO_PT = 72 / 25.4;
@@ -9487,6 +9673,43 @@ function _pdfFmt(n) {
   if (!Number.isFinite(n)) return '0';
   const r = Math.round(n * 1000) / 1000;
   return Object.is(r, -0) ? '0' : String(r);
+}
+
+function _utf16BeHex(str) {
+  const s = String(str || '');
+  let hex = '';
+  for (let i = 0; i < s.length; i++) {
+    hex += s.charCodeAt(i).toString(16).padStart(4, '0').toUpperCase();
+  }
+  return `<${hex}>`;
+}
+
+function _pdfInfoUtf16Hex(str) {
+  const s = String(str || '');
+  let hex = 'FEFF';
+  for (let i = 0; i < s.length; i++) {
+    hex += s.charCodeAt(i).toString(16).padStart(4, '0').toUpperCase();
+  }
+  return `<${hex}>`;
+}
+
+function _pdfCreationDate() {
+  const d = new Date();
+  const pad = (v) => String(v).padStart(2, '0');
+  return `D:${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}Z`;
+}
+
+function _isHalfWidthChar(code) {
+  return code <= 0x007e || (code >= 0xff61 && code <= 0xff9f);
+}
+
+function _measureTextEmUnits(str) {
+  const s = String(str || '');
+  let u = 0;
+  for (let i = 0; i < s.length; i++) {
+    u += _isHalfWidthChar(s.charCodeAt(i)) ? 0.5 : 1.0;
+  }
+  return u;
 }
 
 function _parseCssColorToRgb01(cssColor) {
@@ -9591,7 +9814,7 @@ class _PdfBuilder {
     return this.addObject([header, bytes, footer]);
   }
 
-  buildUint8Array() {
+  buildUint8Array(infoObjId = null) {
     const chunks = [];
     let offset = 0;
     const pushBytes = (u8) => {
@@ -9625,7 +9848,8 @@ class _PdfBuilder {
       pushStr(`${offStr} 00000 n \n`);
     }
 
-    pushStr(`trailer\n<< /Size ${count} /Root 1 0 R >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
+    const infoRef = infoObjId ? ` /Info ${infoObjId} 0 R` : '';
+    pushStr(`trailer\n<< /Size ${count} /Root 1 0 R${infoRef} >>\nstartxref\n${xrefOffset}\n%%EOF\n`);
 
     const totalLen = offset;
     const result = new Uint8Array(totalLen);
@@ -9639,7 +9863,7 @@ class _PdfBuilder {
 }
 
 /**
- * Filter visible entities according to doc layer visibility & includeAux option.
+ * Filter visible entities according to doc layer visibility, kariten, & includeAux option.
  */
 function _collectExportEntities(doc, includeAux = false) {
   const all = doc.entities || [];
@@ -9653,7 +9877,10 @@ function _collectExportEntities(doc, includeAux = false) {
     const lyr = grp?.layers?.[lIdx];
     if (grp && grp.state === 0) continue;
     if (lyr && lyr.state === 0) continue;
-    if (!includeAux && (ent.penColor === 9 || ent.penStyle === 9)) continue;
+    if (!includeAux) {
+      if (ent.penColor === 9 || ent.penStyle === 9) continue;
+      if (ent.type === 'point' && ent.isKariten) continue;
+    }
     visible.push(ent);
   }
   return visible;
@@ -9661,6 +9888,8 @@ function _collectExportEntities(doc, includeAux = false) {
 
 /**
  * Compute page dimensions (pt) and world-to-PDF-point mapping.
+ * Honors JWW paper frame, robust outlier rejection (prevents stray text from shrinking drawing),
+ * and both `scale` and `scaleMode`/`customScale` options.
  */
 function _computePdfLayout(doc, visibleEntities, options = {}) {
   const paperKey = String(options.paperSize || doc.paperSize || 'A3').toUpperCase();
@@ -9671,37 +9900,121 @@ function _computePdfLayout(doc, visibleEntities, options = {}) {
 
   const pageW = pageMmW * PDF_MM_TO_PT;
   const pageH = pageMmH * PDF_MM_TO_PT;
-  const marginMm = Number.isFinite(options.marginMm) ? Math.max(0, options.marginMm) : 10;
-  const marginPt = marginMm * PDF_MM_TO_PT;
-  const availW = Math.max(20, pageW - marginPt * 2);
-  const availH = Math.max(20, pageH - marginPt * 2);
+
+  // Normalize scale mode from either { scaleMode, customScale } or { scale }
+  let scaleMode = options.scaleMode || 'fit';
+  let customScale = Number(options.customScale);
+  if (typeof options.scale === 'number' && options.scale > 0) {
+    scaleMode = 'custom';
+    customScale = options.scale;
+  } else if (options.scale === 'paper') {
+    scaleMode = 'paper';
+  } else if (options.scale === 'fit') {
+    scaleMode = 'fit';
+  }
 
   const blockDefs = doc.blockDefs || null;
-  let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+
+  // Pass 1: Structural geometry bounds (lines, arcs, circles, solids, hatches, dimensions, blocks, images)
+  let sMinX = Infinity, sMinY = Infinity, sMaxX = -Infinity, sMaxY = -Infinity;
+  let structCount = 0;
   for (let i = 0; i < visibleEntities.length; i++) {
-    const b = getEntityBounds(visibleEntities[i], blockDefs);
+    const ent = visibleEntities[i];
+    if (ent.type === 'text' || ent.type === 'point') continue;
+    const b = getEntityBounds(ent, blockDefs);
     if (!b) continue;
+    structCount++;
+    if (b.minX < sMinX) sMinX = b.minX;
+    if (b.minY < sMinY) sMinY = b.minY;
+    if (b.maxX > sMaxX) sMaxX = b.maxX;
+    if (b.maxY > sMaxY) sMaxY = b.maxY;
+  }
+
+  // Pass 2: Include text/points that sit within a reasonable margin around structural bounds
+  // so stray/distant memo text outside the drawing never shrinks the whole sheet.
+  let minX = sMinX, minY = sMinY, maxX = sMaxX, maxY = sMaxY;
+  const hasStruct = structCount > 0 && sMinX <= sMaxX;
+  const padX = hasStruct ? Math.max(20, (sMaxX - sMinX) * 0.15) : Infinity;
+  const padY = hasStruct ? Math.max(20, (sMaxY - sMinY) * 0.15) : Infinity;
+
+  for (let i = 0; i < visibleEntities.length; i++) {
+    const ent = visibleEntities[i];
+    if (hasStruct && ent.type !== 'text' && ent.type !== 'point') continue;
+    const b = getEntityBounds(ent, blockDefs);
+    if (!b) continue;
+    if (hasStruct) {
+      if (b.maxX < sMinX - padX || b.minX > sMaxX + padX || b.maxY < sMinY - padY || b.minY > sMaxY + padY) {
+        continue; // Outlier stray text/point excluded from fit bounds
+      }
+    }
     if (b.minX < minX) minX = b.minX;
     if (b.minY < minY) minY = b.minY;
     if (b.maxX > maxX) maxX = b.maxX;
     if (b.maxY > maxY) maxY = b.maxY;
   }
+
   if (!(minX <= maxX)) {
     minX = -100; maxX = 100; minY = -100; maxY = 100;
   }
 
   const spanX = Math.max(1e-3, maxX - minX);
   const spanY = Math.max(1e-3, maxY - minY);
-  const cx = (minX + maxX) * 0.5;
-  const cy = (minY + maxY) * 0.5;
+  let cx = (minX + maxX) * 0.5;
+  let cy = (minY + maxY) * 0.5;
 
+  // Check if this is a JWW paper-frame drawing (paper mm centered around printerOrigin / (0,0))
+  const srcPaperKey = String(doc.paperSize || paperKey).toUpperCase();
+  const srcBase = PDF_PAPER_SIZES_MM[srcPaperKey] || basePaper;
+  const srcMmW = orientation === 'landscape' ? Math.max(srcBase.w, srcBase.h) : Math.min(srcBase.w, srcBase.h);
+  const srcMmH = orientation === 'landscape' ? Math.min(srcBase.w, srcBase.h) : Math.max(srcBase.w, srcBase.h);
+  const prtOx = Number.isFinite(doc.printerOrigin?.x) ? doc.printerOrigin.x : 0;
+  const prtOy = Number.isFinite(doc.printerOrigin?.y) ? doc.printerOrigin.y : 0;
+
+  const refMinX = hasStruct ? sMinX : minX;
+  const refMaxX = hasStruct ? sMaxX : maxX;
+  const refMinY = hasStruct ? sMinY : minY;
+  const refMaxY = hasStruct ? sMaxY : maxY;
+  const refSpanX = Math.max(1e-3, refMaxX - refMinX);
+  const refSpanY = Math.max(1e-3, refMaxY - refMinY);
+
+  const fitsJwwPaperFrame =
+    doc.format === 'JWW' &&
+    refMinX >= prtOx - srcMmW * 0.6 &&
+    refMaxX <= prtOx + srcMmW * 0.6 &&
+    refMinY >= prtOy - srcMmH * 0.6 &&
+    refMaxY <= prtOy + srcMmH * 0.6 &&
+    (refSpanX >= srcMmW * 0.25 || refSpanY >= srcMmH * 0.25);
+
+  let marginMm = Number.isFinite(options.marginMm) ? Math.max(0, options.marginMm) : 10;
   let worldToPt;
-  if (options.scaleMode === 'custom' && Number(options.customScale) > 0) {
-    worldToPt = PDF_MM_TO_PT / Number(options.customScale);
+
+  if (scaleMode === 'custom' && Number.isFinite(customScale) && customScale > 0) {
+    if (doc.format === 'JWW') {
+      // JWW coordinates are already in paper mm at doc.scale
+      const docScale = Number(doc.scale) > 0 ? Number(doc.scale) : 1;
+      worldToPt = PDF_MM_TO_PT * (customScale === 1 ? 1 : docScale / customScale);
+      if (fitsJwwPaperFrame) {
+        cx = prtOx;
+        cy = prtOy;
+        marginMm = 0;
+      }
+    } else {
+      worldToPt = PDF_MM_TO_PT / customScale;
+    }
+  } else if (scaleMode === 'paper' || (scaleMode === 'fit' && fitsJwwPaperFrame)) {
+    // Map JWW paper frame directly onto target PDF page (1:1 if same paper, exact ratio if scaled e.g. A1->A3)
+    marginMm = 0;
+    cx = prtOx;
+    cy = prtOy;
+    worldToPt = Math.min(pageW / srcMmW, pageH / srcMmH);
   } else {
-    worldToPt = Math.min(availW / spanX, availH / spanY) * 0.96;
+    const marginPtTmp = marginMm * PDF_MM_TO_PT;
+    const availW = Math.max(20, pageW - marginPtTmp * 2);
+    const availH = Math.max(20, pageH - marginPtTmp * 2);
+    worldToPt = Math.min(availW / spanX, availH / spanY);
   }
 
+  const marginPt = marginMm * PDF_MM_TO_PT;
   const originX = pageW * 0.5 - cx * worldToPt;
   const originY = pageH * 0.5 - cy * worldToPt;
 
@@ -9721,6 +10034,7 @@ function _computePdfLayout(doc, visibleEntities, options = {}) {
     worldToPt,
     originX,
     originY,
+    usedPaperFrame: scaleMode === 'paper' || (scaleMode === 'fit' && fitsJwwPaperFrame),
     bounds: { minX, minY, maxX, maxY, cx, cy },
     toPdf
   };
@@ -9773,7 +10087,7 @@ async function _imageSrcToJpeg(src) {
     img.crossOrigin = 'anonymous';
     img.onload = () => {
       try {
-        const maxDim = 1600;
+        const maxDim = 2048;
         let w = img.naturalWidth || img.width || 256;
         let h = img.naturalHeight || img.height || 256;
         if (Math.max(w, h) > maxDim) {
@@ -9788,7 +10102,7 @@ async function _imageSrcToJpeg(src) {
         c.fillStyle = '#ffffff';
         c.fillRect(0, 0, w, h);
         c.drawImage(img, 0, 0, w, h);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.92);
         const comma = dataUrl.indexOf(',');
         if (comma < 0) return resolve(null);
         resolve({ bytes: _base64ToBytes(dataUrl.slice(comma + 1)), width: w, height: h });
@@ -9802,104 +10116,94 @@ async function _imageSrcToJpeg(src) {
 }
 
 /**
- * Render all Japanese/Unicode text & dimension labels onto a high-DPI transparent canvas
- * so every PDF viewer renders them identically with zero font-encoding/mojibake issues.
+ * Emit crisp vector PDF text (and optional opaque white knockout background)
+ * using Type0 CJK CIDFont /FJP (/HeiseiKakuGo-W5 + /UniJIS-UTF16-H, UTF-16BE hex).
  */
-async function _renderTextOverlayLayer(textJobs, layout) {
-  if (typeof document === 'undefined' || textJobs.length === 0) return null;
+function _emitPdfVectorTextJob(ops, job) {
+  const rawText = String(job.text || '');
+  if (!rawText.trim()) return;
 
-  // Target ~180 DPI capped at 2400px on longest side
-  const dpiScale = Math.min(2.5, 2400 / Math.max(layout.pageW, layout.pageH));
-  const cw = Math.max(1, Math.round(layout.pageW * dpiScale));
-  const ch = Math.max(1, Math.round(layout.pageH * dpiScale));
+  const lines = job.lines && job.lines.length > 0 ? job.lines : rawText.split(/\r?\n/);
+  const fontPt = Math.max(1.5, Number(job.fontPt) || 8);
+  const angleRad = ((Number(job.angleDeg) || 0) * Math.PI) / 180;
+  const cos = Math.cos(angleRad);
+  const sin = Math.sin(angleRad);
+  const sx = Math.max(0.25, Math.min(4.0, Number(job.scaleX) || 1));
+  const charSpacePt = Number.isFinite(job.charSpacePt) ? job.charSpacePt : 0;
+  const lineStepPt = Number.isFinite(job.lineStepPt) ? job.lineStepPt : fontPt * 1.25;
+  const localOffX = Number.isFinite(job.localOffX) ? job.localOffX : 0;
+  const localOffY = Number.isFinite(job.localOffY) ? job.localOffY : 0;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = cw;
-  canvas.height = ch;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-
-  ctx.clearRect(0, 0, cw, ch);
-
-  // Helper: PDF (px, py) [Y-up] -> Canvas (cx, cy) [Y-down]
-  const pdfToCanvas = (px, py) => ({
-    x: px * dpiScale,
-    y: ch - py * dpiScale
+  const mapLocal = (lx, ly) => ({
+    x: job.pdfX + lx * cos - ly * sin,
+    y: job.pdfY + lx * sin + ly * cos
   });
 
-  for (let i = 0; i < textJobs.length; i++) {
-    const job = textJobs[i];
-    const cp = pdfToCanvas(job.pdfX, job.pdfY);
-    const fontPx = Math.max(4, job.fontPt * dpiScale);
+  const bw = Math.max(fontPt * 0.5, Number(job.boxW) || (_measureTextEmUnits(lines[0]) * fontPt * sx));
 
-    ctx.save();
-    ctx.translate(cp.x, cp.y);
-    if (job.angleDeg) {
-      ctx.rotate((-job.angleDeg * Math.PI) / 180);
-    }
-
-    if (job.kind === 'dimension') {
-      ctx.fillStyle = job.colorCss;
-      ctx.font = `bold ${fontPx.toFixed(1)}px "MS Gothic", "Hiragino Kaku Gothic ProN", "Yu Gothic", monospace`;
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText(job.text || '', 0, -2 * dpiScale);
-    } else {
-      const m = job.metrics;
-      const scalePt = job.worldToPt * dpiScale;
-      const screenLineH = m.lineH * scalePt;
-      const screenH = m.totalH * scalePt;
-      const screenPad = m.pad * scalePt;
-      const screenOffX = m.offsetX * scalePt;
-      const screenOffY = -m.offsetY * scalePt - screenH;
-      const scaleX = m.charH > 1e-6 && m.charW > 1e-6 ? Math.max(0.25, Math.min(4, m.charW / m.charH)) : 1;
-
-      ctx.fillStyle = job.colorCss;
-      ctx.font = `${fontPx.toFixed(1)}px "${job.fontName || 'MS Gothic'}", "Hiragino Kaku Gothic ProN", "Yu Gothic", monospace`;
-      ctx.textBaseline = 'top';
-      ctx.textAlign = 'left';
-
-      if (Math.abs(scaleX - 1) > 0.02) {
-        ctx.scale(scaleX, 1);
-        const invSX = 1 / scaleX;
-        for (let l = 0; l < m.lines.length; l++) {
-          ctx.fillText(m.lines[l], (screenOffX + screenPad) * invSX, screenOffY + screenPad + l * screenLineH);
-        }
-      } else {
-        for (let l = 0; l < m.lines.length; l++) {
-          ctx.fillText(m.lines[l], screenOffX + screenPad, screenOffY + screenPad + l * screenLineH);
-        }
-      }
-    }
-    ctx.restore();
+  // Optional opaque white (or custom boxFill) knockout rectangle behind text
+  if (job.knockout || job.boxFillRgb) {
+    const fillRgb = job.boxFillRgb || [1, 1, 1];
+    const padX = Number.isFinite(job.knockoutPadX) ? job.knockoutPadX : fontPt * 0.16;
+    const padY = Number.isFinite(job.knockoutPadY) ? job.knockoutPadY : fontPt * 0.12;
+    const bh = Math.max(fontPt, Number(job.boxH) || (lines.length === 1 ? fontPt : (lines.length - 1) * lineStepPt + fontPt));
+    const x0 = localOffX - padX;
+    const y0 = localOffY - padY;
+    const x1 = localOffX + bw + padX;
+    const y1 = localOffY + bh + padY;
+    const c0 = mapLocal(x0, y0);
+    const c1 = mapLocal(x1, y0);
+    const c2 = mapLocal(x1, y1);
+    const c3 = mapLocal(x0, y1);
+    ops.push(`${_pdfFmt(fillRgb[0])} ${_pdfFmt(fillRgb[1])} ${_pdfFmt(fillRgb[2])} rg`);
+    ops.push(`${_pdfFmt(c0.x)} ${_pdfFmt(c0.y)} m ${_pdfFmt(c1.x)} ${_pdfFmt(c1.y)} l ${_pdfFmt(c2.x)} ${_pdfFmt(c2.y)} l ${_pdfFmt(c3.x)} ${_pdfFmt(c3.y)} l h f`);
   }
 
-  const imgData = ctx.getImageData(0, 0, cw, ch).data;
-  const pixelCount = cw * ch;
-  const rgb = new Uint8Array(pixelCount * 3);
-  const alpha = new Uint8Array(pixelCount);
-  let hasNonEmpty = false;
-  for (let p = 0, s = 0, d = 0; p < pixelCount; p++, s += 4, d += 3) {
-    rgb[d] = imgData[s];
-    rgb[d + 1] = imgData[s + 1];
-    rgb[d + 2] = imgData[s + 2];
-    const a = imgData[s + 3];
-    alpha[p] = a;
-    if (a > 0) hasNonEmpty = true;
+  // Emit Type0 CJK vector text
+  ops.push('BT');
+  ops.push(`${_pdfFmt(job.rgb[0])} ${_pdfFmt(job.rgb[1])} ${_pdfFmt(job.rgb[2])} rg`);
+  if (job.isBold) {
+    ops.push(`${_pdfFmt(job.rgb[0])} ${_pdfFmt(job.rgb[1])} ${_pdfFmt(job.rgb[2])} RG ${_pdfFmt(Math.max(0.15, fontPt * 0.03))} w 2 Tr`);
   }
-  if (!hasNonEmpty) return null;
+  ops.push(`/FJP ${_pdfFmt(fontPt)} Tf`);
+  if (Math.abs(charSpacePt) > 0.005) {
+    // Tc operates in unscaled text space, so divide by sx
+    ops.push(`${_pdfFmt(charSpacePt / sx)} Tc`);
+  }
 
-  const compressedRgb = await _deflateBytes(rgb);
-  const compressedAlpha = await _deflateBytes(alpha);
+  // CJK em-box baseline sits ~0.12*fontPt above bottom of character cell
+  const baselineLift = fontPt * 0.12;
+  const italicShear = job.isItalic ? 0.22 : 0;
+  const a = sx * cos;
+  const b = sx * sin;
+  const c = -sin + italicShear * cos;
+  const d = cos + italicShear * sin;
 
-  return {
-    width: cw,
-    height: ch,
-    rgbBytes: compressedRgb || rgb,
-    alphaBytes: compressedAlpha || alpha,
-    rgbFlate: Boolean(compressedRgb),
-    alphaFlate: Boolean(compressedAlpha)
-  };
+  for (let l = 0; l < lines.length; l++) {
+    const lineStr = lines[l];
+    if (!lineStr) continue;
+    // Line 0 is top line; bottom line sits at localOffY + baselineLift
+    const ly = localOffY + (lines.length - 1 - l) * lineStepPt + baselineLift;
+    let lx = localOffX;
+    if (job.align === 'center') {
+      const lineW = _measureTextEmUnits(lineStr) * fontPt * sx + Math.max(0, lineStr.length - 1) * charSpacePt;
+      lx = localOffX + (bw - lineW) * 0.5;
+    } else if (job.align === 'right') {
+      const lineW = _measureTextEmUnits(lineStr) * fontPt * sx + Math.max(0, lineStr.length - 1) * charSpacePt;
+      lx = localOffX + (bw - lineW);
+    }
+    const pos = mapLocal(lx, ly);
+    ops.push(`${_pdfFmt(a)} ${_pdfFmt(b)} ${_pdfFmt(c)} ${_pdfFmt(d)} ${_pdfFmt(pos.x)} ${_pdfFmt(pos.y)} Tm`);
+    ops.push(`${_utf16BeHex(lineStr)} Tj`);
+  }
+
+  if (Math.abs(charSpacePt) > 0.005) {
+    ops.push('0 Tc');
+  }
+  if (job.isBold) {
+    ops.push('0 Tr');
+  }
+  ops.push('ET');
 }
 
 /**
@@ -9911,40 +10215,84 @@ async function exportPdfBlob(doc, options = {}) {
   const visible = _collectExportEntities(doc, includeAux);
   const layout = _computePdfLayout(doc, visible, options);
   const docPalette = doc.penColorPalette || null;
+  const docLineStyles = doc.lineStyles || null;
+  const prtDotRadii = doc.prtDotRadii || null;
   const blockDefs = doc.blockDefs || null;
 
-  const resolveColor = (ent, explicitCss = null) => {
+  // Faithful JW-CAD printer color resolver:
+  // Pure black (0,0,0), pure red (1,0,0), preserves JWW m_PrtPen without #111827 slate shift.
+  const resolveColor = (ent, explicitCss = null, isFill = false, penColorOverride = null) => {
     if (colorMode === 'mono') {
-      return { css: '#000000', rgb: [0, 0, 0] };
+      return isFill
+        ? { css: '#bfbfbf', rgb: [0.75, 0.75, 0.75] }
+        : { css: '#000000', rgb: [0, 0, 0] };
     }
-    const css = explicitCss || getPenColorCss(ent.penColor || 2, 'light', ent.customColor, docPalette);
-    return { css, rgb: _parseCssColorToRgb01(css) };
+    const penColor = penColorOverride != null ? penColorOverride : (ent.penColor || 2);
+    let rawHex = null;
+    if (typeof explicitCss === 'string' && explicitCss.trim().length > 0) {
+      rawHex = explicitCss.trim();
+    } else if (typeof ent.customColor === 'string' && ent.customColor.trim().length > 0) {
+      rawHex = ent.customColor.trim();
+    } else if (docPalette && docPalette[penColor]) {
+      const p = docPalette[penColor];
+      rawHex = typeof p === 'string' ? p : (p.light || p.dark);
+    } else if (typeof JWCAD_SXF_DEFAULT_COLORS !== 'undefined' && JWCAD_SXF_DEFAULT_COLORS[penColor]) {
+      rawHex = JWCAD_SXF_DEFAULT_COLORS[penColor].light;
+    } else {
+      const entry = JWCAD_PEN_COLORS[penColor] || JWCAD_PEN_COLORS[2];
+      rawHex = entry.light;
+    }
+
+    // Normalize UI slate-gray default (#111827) to pure black (#000000) for business PDF printing
+    if (typeof rawHex === 'string' && rawHex.trim().toLowerCase() === '#111827') {
+      rawHex = '#000000';
+    }
+    let rgb = _parseCssColorToRgb01(rawHex);
+    // Map pure/near-white strokes or text on white paper to pure black (0,0,0); keep white fills white
+    if (!isFill && rgb[0] > 0.96 && rgb[1] > 0.96 && rgb[2] > 0.96) {
+      rawHex = '#000000';
+      rgb = [0, 0, 0];
+    }
+    return { css: rawHex || '#000000', rgb };
   };
 
-  const resolveLineWidthPt = (ent) => {
-    let raw = ent.penWidth;
-    if (raw == null || !(Number(raw) > 0)) {
-      if (doc.penWidths && ent.penColor != null) raw = doc.penWidths[ent.penColor];
+  // Accurate JW-CAD physical line weight in PDF points (typically 0.12 - 0.96 pt)
+  const resolveLineWidthPt = (ent, penColorOverride = null, rawWidthOverride = null) => {
+    const penColor = penColorOverride != null ? penColorOverride : ent.penColor;
+    if (rawWidthOverride == null && Number.isFinite(ent.penWidthMm) && ent.penWidthMm > 0) {
+      return Math.max(0.12, Math.min(2.5, ent.penWidthMm * PDF_MM_TO_PT));
     }
-    const w = Number(raw);
+    const rawW = rawWidthOverride != null ? rawWidthOverride : ent.penWidthRaw;
+    if ((Number(rawW) > 0 || (doc.penWidths && penColor != null && doc.penWidths[penColor] > 0)) && typeof jwwPenWidthToMm === 'function') {
+      const mm = jwwPenWidthToMm(rawW || 0, penColor, doc.penWidths, Boolean(doc.is100thMmMode));
+      return Math.max(0.12, Math.min(2.5, mm * PDF_MM_TO_PT));
+    }
+    const w = Number(ent.penWidth);
     const base = Number.isFinite(w) && w > 0 ? w : 1;
-    return Math.max(0.25, Math.min(4.5, base * 0.45));
+    return Math.max(0.15, Math.min(2.5, base * 0.36));
+  };
+
+  // Resolve JW-CAD / SXF line dash pattern in PDF points (physical paper mm -> pt)
+  const resolveDashPt = (penStyle) => {
+    const ps = penStyle || 1;
+    if (ps === 1 || ps === 100 || ps === 101) return [];
+    let dashMm = null;
+    if (docLineStyles && docLineStyles[ps]?.dashMm?.length >= 2) {
+      dashMm = docLineStyles[ps].dashMm;
+    } else if (JWCAD_LINE_STYLES[ps]?.dashMm?.length >= 2) {
+      dashMm = JWCAD_LINE_STYLES[ps].dashMm;
+    }
+    if (!dashMm || dashMm.length < 2) return [];
+    return dashMm.map((mm) => Math.max(0.5, mm * PDF_MM_TO_PT));
   };
 
   const imageXObjects = []; // { name, bytes, width, height }
+  const imageOps = [];
+  const solidOps = [];
+  const vectorOps = [];
   const textJobs = [];
-  const ops = [];
 
-  // White paper background
-  ops.push('1 1 1 rg');
-  ops.push(`0 0 ${_pdfFmt(layout.pageW)} ${_pdfFmt(layout.pageH)} re f`);
-
-  // Clip to printable area
-  ops.push('q');
-  ops.push(`${_pdfFmt(layout.marginPt)} ${_pdfFmt(layout.marginPt)} ${_pdfFmt(layout.pageW - layout.marginPt * 2)} ${_pdfFmt(layout.pageH - layout.marginPt * 2)} re W n`);
-  ops.push('1 J 1 j'); // round caps & joins
-
-  // Collect raster image overlays first (drawn underneath vectors)
+  // Collect raster image overlays first (drawn underneath solids & vectors)
   for (let i = 0; i < visible.length; i++) {
     const ent = visible[i];
     if (ent.type !== 'image' || ent.missingImage || !ent.src) continue;
@@ -9960,59 +10308,62 @@ async function exportPdfBlob(doc, options = {}) {
     const cos = Math.cos(rad);
     const sin = Math.sin(rad);
 
-    ops.push('q');
-    ops.push('/GSImg gs');
-    ops.push(`${_pdfFmt(wPt * cos)} ${_pdfFmt(wPt * sin)} ${_pdfFmt(-hPt * sin)} ${_pdfFmt(hPt * cos)} ${_pdfFmt(p0.x)} ${_pdfFmt(p0.y)} cm`);
-    ops.push(`/${name} Do`);
-    ops.push('Q');
+    imageOps.push('q');
+    imageOps.push('/GSImg gs');
+    imageOps.push(`${_pdfFmt(wPt * cos)} ${_pdfFmt(wPt * sin)} ${_pdfFmt(-hPt * sin)} ${_pdfFmt(hPt * cos)} ${_pdfFmt(p0.x)} ${_pdfFmt(p0.y)} cm`);
+    imageOps.push(`/${name} Do`);
+    imageOps.push('Q');
   }
 
-  // Recursive entity vector emitter
+  // Recursive entity vector emitter (separates solids, strokes, and vector text for authentic JW-CAD draw order)
   const emitEntity = (ent, mapPt, scaleFactor, rotDegAcc, depth) => {
     if (!ent || depth > 8) return;
-    if (ent.type === 'image') return; // already drawn
+    if (ent.type === 'image') return; // already emitted
 
-    const col = resolveColor(ent);
+    const col = resolveColor(ent, null, false);
     const lwPt = resolveLineWidthPt(ent);
-    const dash = getLineDashPattern(ent.penStyle || 1, 1);
+    const dashPt = resolveDashPt(ent.penStyle || 1);
 
-    const setStrokeStyle = () => {
-      ops.push(`${_pdfFmt(col.rgb[0])} ${_pdfFmt(col.rgb[1])} ${_pdfFmt(col.rgb[2])} RG`);
-      ops.push(`${_pdfFmt(lwPt)} w`);
-      if (dash && dash.length > 0) {
-        const dStr = dash.map((v) => _pdfFmt(Math.max(0.5, v * 0.6))).join(' ');
-        ops.push(`[${dStr}] 0 d`);
+    const setStrokeStyle = (targetOps, strokeCol = col, widthPt = lwPt, dashArr = dashPt) => {
+      targetOps.push(`${_pdfFmt(strokeCol.rgb[0])} ${_pdfFmt(strokeCol.rgb[1])} ${_pdfFmt(strokeCol.rgb[2])} RG`);
+      targetOps.push(`${_pdfFmt(widthPt)} w`);
+      if (dashArr && dashArr.length > 0) {
+        const dStr = dashArr.map((v) => _pdfFmt(v)).join(' ');
+        targetOps.push(`0 J [${dStr}] 0 d`);
       } else {
-        ops.push('[] 0 d');
+        targetOps.push('1 J [] 0 d');
       }
     };
 
     if (ent.type === 'line') {
       const p1 = mapPt(ent.x1, ent.y1);
       const p2 = mapPt(ent.x2, ent.y2);
-      setStrokeStyle();
-      ops.push(`${_pdfFmt(p1.x)} ${_pdfFmt(p1.y)} m ${_pdfFmt(p2.x)} ${_pdfFmt(p2.y)} l S`);
+      setStrokeStyle(vectorOps);
+      vectorOps.push(`${_pdfFmt(p1.x)} ${_pdfFmt(p1.y)} m ${_pdfFmt(p2.x)} ${_pdfFmt(p2.y)} l S`);
     } else if (ent.type === 'circle' || ent.type === 'arc') {
       const isFull = ent.type === 'circle' || Boolean(ent.isFullCircle) || Math.abs(ent.sweepAngle ?? TWO_PI) >= TWO_PI - 1e-4;
       const sA = isFull ? 0 : (ent.startAngle || 0);
       const sweep = isFull ? TWO_PI : (ent.sweepAngle || TWO_PI);
-      setStrokeStyle();
-      _emitPdfArcPath(ops, ent.cx, ent.cy, ent.r, sA, sweep, ent.aspectRatio || 1, ent.tiltAngle || 0, mapPt, true);
-      ops.push(isFull ? 'h S' : 'S');
+      setStrokeStyle(vectorOps);
+      _emitPdfArcPath(vectorOps, ent.cx, ent.cy, ent.r, sA, sweep, ent.aspectRatio || 1, ent.tiltAngle || 0, mapPt, true);
+      vectorOps.push(isFull ? 'h S' : 'S');
     } else if (ent.type === 'point') {
+      if (!includeAux && ent.isKariten) return;
       const p = mapPt(ent.x, ent.y);
-      setStrokeStyle();
-      ops.push('[] 0 d');
-      const sz = 2.5;
-      ops.push(`${_pdfFmt(p.x - sz)} ${_pdfFmt(p.y)} m ${_pdfFmt(p.x + sz)} ${_pdfFmt(p.y)} l ${_pdfFmt(p.x)} ${_pdfFmt(p.y - sz)} m ${_pdfFmt(p.x)} ${_pdfFmt(p.y + sz)} l S`);
+      const dotMm = prtDotRadii && ent.penColor != null && Number.isFinite(prtDotRadii[ent.penColor])
+        ? prtDotRadii[ent.penColor]
+        : 0.15;
+      if (dotMm <= 0 && !includeAux) return;
+      const rPt = Math.max(0.35, Math.min(2.0, dotMm * PDF_MM_TO_PT));
+      vectorOps.push(`${_pdfFmt(col.rgb[0])} ${_pdfFmt(col.rgb[1])} ${_pdfFmt(col.rgb[2])} rg`);
+      _emitPdfArcPath(vectorOps, p.x, p.y, rPt, 0, TWO_PI, 1, 0, (x, y) => ({ x, y }), true);
+      vectorOps.push('h f');
     } else if (ent.type === 'solid') {
       const st = ent.solidType || 'polygon';
-      const fillCol = colorMode === 'mono'
-        ? { rgb: [0.65, 0.65, 0.65] }
-        : resolveColor(ent, ent.fillColor || ent.customColor || null);
-      ops.push('q');
-      ops.push('/GSSolid gs');
-      ops.push(`${_pdfFmt(fillCol.rgb[0])} ${_pdfFmt(fillCol.rgb[1])} ${_pdfFmt(fillCol.rgb[2])} rg`);
+      const fillCol = resolveColor(ent, ent.fillColor || ent.customColor || null, true);
+      solidOps.push('q');
+      solidOps.push('/GSSolid gs');
+      solidOps.push(`${_pdfFmt(fillCol.rgb[0])} ${_pdfFmt(fillCol.rgb[1])} ${_pdfFmt(fillCol.rgb[2])} rg`);
 
       if ((st === 'circle' || st === 'arc' || st === 'bow' || st === 'sector') && Number.isFinite(ent.cx)) {
         const isFull = st === 'circle' || Math.abs(ent.sweepAngle ?? TWO_PI) >= TWO_PI - 1e-4;
@@ -10020,119 +10371,240 @@ async function exportPdfBlob(doc, options = {}) {
         const sweep = isFull ? TWO_PI : (ent.sweepAngle || TWO_PI);
         if (st === 'sector' && !isFull) {
           const pc = mapPt(ent.cx, ent.cy);
-          ops.push(`${_pdfFmt(pc.x)} ${_pdfFmt(pc.y)} m`);
-          _emitPdfArcPath(ops, ent.cx, ent.cy, ent.r, sA, sweep, ent.aspect || ent.aspectRatio || 1, ent.tilt || ent.tiltAngle || 0, mapPt, false);
+          solidOps.push(`${_pdfFmt(pc.x)} ${_pdfFmt(pc.y)} m`);
+          _emitPdfArcPath(solidOps, ent.cx, ent.cy, ent.r, sA, sweep, ent.aspect || ent.aspectRatio || 1, ent.tilt || ent.tiltAngle || 0, mapPt, false);
         } else {
-          _emitPdfArcPath(ops, ent.cx, ent.cy, ent.r, sA, sweep, ent.aspect || ent.aspectRatio || 1, ent.tilt || ent.tiltAngle || 0, mapPt, true);
+          _emitPdfArcPath(solidOps, ent.cx, ent.cy, ent.r, sA, sweep, ent.aspect || ent.aspectRatio || 1, ent.tilt || ent.tiltAngle || 0, mapPt, true);
         }
-        ops.push('h f');
+        solidOps.push('h f');
       } else if (ent.points && ent.points.length >= 3) {
         const pts = ent.points;
         const p0 = mapPt(pts[0].x, pts[0].y);
-        ops.push(`${_pdfFmt(p0.x)} ${_pdfFmt(p0.y)} m`);
+        solidOps.push(`${_pdfFmt(p0.x)} ${_pdfFmt(p0.y)} m`);
         for (let k = 1; k < pts.length; k++) {
           const pk = mapPt(pts[k].x, pts[k].y);
-          ops.push(`${_pdfFmt(pk.x)} ${_pdfFmt(pk.y)} l`);
+          solidOps.push(`${_pdfFmt(pk.x)} ${_pdfFmt(pk.y)} l`);
         }
-        ops.push('h f');
+        solidOps.push('h f');
       }
-      ops.push('Q');
+      solidOps.push('Q');
     } else if (ent.type === 'hatch') {
       const segs = generateHatchSegments(ent);
       if (segs.length > 0) {
-        setStrokeStyle();
+        setStrokeStyle(vectorOps);
         for (let k = 0; k < segs.length; k++) {
           const s = segs[k];
           const p1 = mapPt(s.x1, s.y1);
           const p2 = mapPt(s.x2, s.y2);
-          ops.push(`${_pdfFmt(p1.x)} ${_pdfFmt(p1.y)} m ${_pdfFmt(p2.x)} ${_pdfFmt(p2.y)} l`);
+          vectorOps.push(`${_pdfFmt(p1.x)} ${_pdfFmt(p1.y)} m ${_pdfFmt(p2.x)} ${_pdfFmt(p2.y)} l`);
         }
-        ops.push('S');
+        vectorOps.push('S');
       }
     } else if (ent.type === 'dimension') {
       const g = normalizeDimensionGeom(ent);
+      const senCol = ent.senHdr ? resolveColor(ent, null, false, ent.senHdr.penColor) : col;
+      const senLw = ent.senHdr
+        ? resolveLineWidthPt(ent, ent.senHdr.penColor, ent.senHdr.penWidth)
+        : Math.max(0.24, Math.min(0.48, lwPt));
+      const senDash = ent.senHdr ? resolveDashPt(ent.senHdr.penStyle) : [];
+
       const sp1 = mapPt(g.p1.x, g.p1.y);
       const sp2 = mapPt(g.p2.x, g.p2.y);
       const sd1 = mapPt(g.dStart.x, g.dStart.y);
       const sd2 = mapPt(g.dEnd.x, g.dEnd.y);
-      const st = mapPt(g.textPos.x, g.textPos.y);
 
-      ops.push(`${_pdfFmt(col.rgb[0])} ${_pdfFmt(col.rgb[1])} ${_pdfFmt(col.rgb[2])} RG`);
-      ops.push(`${_pdfFmt(Math.max(0.3, lwPt * 0.8))} w [] 0 d`);
+      setStrokeStyle(vectorOps, senCol, senLw, senDash);
 
-      if (!ent.dimKind || ent.dimKind === 'linear') {
-        ops.push(`${_pdfFmt(sp1.x)} ${_pdfFmt(sp1.y)} m ${_pdfFmt(sd1.x)} ${_pdfFmt(sd1.y)} l`);
-        ops.push(`${_pdfFmt(sp2.x)} ${_pdfFmt(sp2.y)} m ${_pdfFmt(sd2.x)} ${_pdfFmt(sd2.y)} l`);
+      // Extension lines (use exact JWW m_SenHo1/m_SenHo2 when available)
+      if (ent.extLine1 || ent.extLine2) {
+        if (ent.extLine1) {
+          const e1a = mapPt(ent.extLine1.x1, ent.extLine1.y1);
+          const e1b = mapPt(ent.extLine1.x2, ent.extLine1.y2);
+          vectorOps.push(`${_pdfFmt(e1a.x)} ${_pdfFmt(e1a.y)} m ${_pdfFmt(e1b.x)} ${_pdfFmt(e1b.y)} l`);
+        }
+        if (ent.extLine2) {
+          const e2a = mapPt(ent.extLine2.x1, ent.extLine2.y1);
+          const e2b = mapPt(ent.extLine2.x2, ent.extLine2.y2);
+          vectorOps.push(`${_pdfFmt(e2a.x)} ${_pdfFmt(e2a.y)} m ${_pdfFmt(e2b.x)} ${_pdfFmt(e2b.y)} l`);
+        }
+      } else if (!ent.dimKind || ent.dimKind === 'linear') {
+        if (Math.hypot(sd1.x - sp1.x, sd1.y - sp1.y) > 0.5) {
+          vectorOps.push(`${_pdfFmt(sp1.x)} ${_pdfFmt(sp1.y)} m ${_pdfFmt(sd1.x)} ${_pdfFmt(sd1.y)} l`);
+        }
+        if (Math.hypot(sd2.x - sp2.x, sd2.y - sp2.y) > 0.5) {
+          vectorOps.push(`${_pdfFmt(sp2.x)} ${_pdfFmt(sp2.y)} m ${_pdfFmt(sd2.x)} ${_pdfFmt(sd2.y)} l`);
+        }
       }
-      ops.push(`${_pdfFmt(sd1.x)} ${_pdfFmt(sd1.y)} m ${_pdfFmt(sd2.x)} ${_pdfFmt(sd2.y)} l`);
+      vectorOps.push(`${_pdfFmt(sd1.x)} ${_pdfFmt(sd1.y)} m ${_pdfFmt(sd2.x)} ${_pdfFmt(sd2.y)} l`);
 
-      const ang = Math.atan2(sd2.y - sd1.y, sd2.x - sd1.x);
-      const arrowPt = Math.max(3, Math.min(12, (Number(ent.arrowSize) || 7) * 0.55));
-      const emitArrow = (ax, ay, dir) => {
-        const xA = ax - arrowPt * Math.cos(dir - 0.35);
-        const yA = ay - arrowPt * Math.sin(dir - 0.35);
-        const xB = ax - arrowPt * Math.cos(dir + 0.35);
-        const yB = ay - arrowPt * Math.sin(dir + 0.35);
-        ops.push(`${_pdfFmt(xA)} ${_pdfFmt(yA)} m ${_pdfFmt(ax)} ${_pdfFmt(ay)} l ${_pdfFmt(xB)} ${_pdfFmt(yB)} l`);
-      };
-      if (ent.dimKind === 'radius') {
-        emitArrow(sd2.x, sd2.y, ang);
+      // Clean, subtle JW-CAD style arrowheads
+      const dimLenPt = Math.hypot(sd2.x - sd1.x, sd2.y - sd1.y);
+      if (dimLenPt > 4) {
+        const ang = Math.atan2(sd2.y - sd1.y, sd2.x - sd1.x);
+        const arrowPt = Math.max(2.0, Math.min(5.0, dimLenPt * 0.15, (Number(ent.arrowSize) || 5) * 0.55));
+        const emitArrow = (ax, ay, dir) => {
+          const xA = ax - arrowPt * Math.cos(dir - 0.3);
+          const yA = ay - arrowPt * Math.sin(dir - 0.3);
+          const xB = ax - arrowPt * Math.cos(dir + 0.3);
+          const yB = ay - arrowPt * Math.sin(dir + 0.3);
+          vectorOps.push(`${_pdfFmt(xA)} ${_pdfFmt(yA)} m ${_pdfFmt(ax)} ${_pdfFmt(ay)} l ${_pdfFmt(xB)} ${_pdfFmt(yB)} l`);
+        };
+        if (ent.dimKind === 'radius') {
+          emitArrow(sd2.x, sd2.y, ang);
+        } else {
+          emitArrow(sd1.x, sd1.y, ang + Math.PI);
+          emitArrow(sd2.x, sd2.y, ang);
+        }
+      }
+      vectorOps.push('S');
+
+      // Dimension text: JWW CDataSunpou has exact m_Moji position/size/color; web-created uses centered midpoint
+      const effScale = layout.worldToPt * scaleFactor;
+      const textCol = ent.mojiHdr ? resolveColor(ent, null, false, ent.mojiHdr.penColor) : col;
+      if (ent.mojiHdr) {
+        const tp = mapPt(g.textPos.x, g.textPos.y);
+        const charH = Math.abs(Number(ent.fontSize) || 3.0);
+        const charW = Math.abs(Number(ent.sizeX) || charH);
+        const fontPt = Math.max(2.5, charH * effScale);
+        let sx = charH > 1e-6 ? Math.max(0.25, Math.min(4.0, charW / charH)) : 1;
+        const spacingPt = Number.isFinite(ent.spacing) ? ent.spacing * effScale : 0;
+        const txt = String(g.text || '');
+        const spanWorld = Number.isFinite(ent.mx2) && Number.isFinite(ent.my2)
+          ? Math.hypot(ent.mx2 - g.textPos.x, ent.my2 - g.textPos.y)
+          : 0;
+        const naturalW = _measureTextEmUnits(txt) * fontPt * sx + Math.max(0, txt.length - 1) * spacingPt;
+        if (spanWorld > charW * 0.5 && naturalW > spanWorld * effScale * 1.02) {
+          sx *= (spanWorld * effScale) / naturalW;
+        }
+        const finalW = _measureTextEmUnits(txt) * fontPt * sx + Math.max(0, txt.length - 1) * spacingPt;
+        const isBold = Number(ent.mojiShu) >= 20000;
+        const isItalic = (Number(ent.mojiShu) % 20000) >= 10000;
+        textJobs.push({
+          pdfX: tp.x,
+          pdfY: tp.y,
+          fontPt,
+          scaleX: sx,
+          charSpacePt: spacingPt,
+          angleDeg: (Number(ent.angleDeg) || 0) + rotDegAcc,
+          align: 'left',
+          localOffX: 0,
+          localOffY: 0,
+          boxW: finalW,
+          boxH: fontPt,
+          knockout: true,
+          isBold,
+          isItalic,
+          text: txt,
+          rgb: textCol.rgb
+        });
       } else {
-        emitArrow(sd1.x, sd1.y, ang + Math.PI);
-        emitArrow(sd2.x, sd2.y, ang);
+        const st = mapPt(g.textPos.x, g.textPos.y);
+        let rotDeg = (g.angleDeg || 0) + rotDegAcc;
+        if (rotDeg > 90 && rotDeg <= 270) rotDeg -= 180;
+        if (rotDeg < -90 && rotDeg >= -270) rotDeg += 180;
+        const fontPt = Math.max(3.5, (Number(ent.fontSize) || 10) * effScale);
+        const txt = String(g.text || '');
+        const wEst = _measureTextEmUnits(txt) * fontPt;
+        textJobs.push({
+          pdfX: st.x,
+          pdfY: st.y,
+          fontPt,
+          scaleX: 1,
+          charSpacePt: 0,
+          angleDeg: rotDeg,
+          align: 'center',
+          localOffX: -wEst * 0.5,
+          localOffY: 1.5,
+          boxW: wEst,
+          boxH: fontPt,
+          knockout: true,
+          isBold: false,
+          isItalic: false,
+          text: txt,
+          rgb: textCol.rgb
+        });
       }
-      ops.push('S');
-
-      let rotDeg = (g.angleDeg || 0) + rotDegAcc;
-      if (rotDeg > 90 && rotDeg <= 270) rotDeg -= 180;
-      if (rotDeg < -90 && rotDeg >= -270) rotDeg += 180;
-      const fontPt = Math.max(5, (Number(ent.fontSize) || 10) * layout.worldToPt * scaleFactor);
-      textJobs.push({
-        kind: 'dimension',
-        pdfX: st.x,
-        pdfY: st.y,
-        fontPt,
-        angleDeg: rotDeg,
-        text: g.text || '',
-        colorCss: col.css,
-        rgb: col.rgb
-      });
     } else if (ent.type === 'text') {
       const sp = mapPt(ent.x, ent.y);
       const m = getTextWorldMetrics(ent);
       const effScale = layout.worldToPt * scaleFactor;
-      const fontPt = Math.max(3, m.charH * effScale);
+      const fontPt = Math.max(2.0, m.charH * effScale);
       const angleDeg = Number(ent.angleDeg ?? ent.angle ?? 0) + rotDegAcc;
+      const lines = m.lines;
+      let sx = m.charH > 1e-6 && m.charW > 1e-6 ? Math.max(0.25, Math.min(4.0, m.charW / m.charH)) : 1;
+      const rawSpacing = Number.isFinite(ent.spacing) ? ent.spacing : 0;
+      const charSpacePt = rawSpacing * effScale;
 
-      // Vector textbox border/fill if enabled
-      if (ent.isTextbox || ent.boxBorder || ent.boxFill) {
+      // Clamp horizontal scale to JWW's exact (x2, y2) string span so long strings (e.g. 工事名) never overflow cells
+      if (lines.length === 1 && Number.isFinite(ent.x2) && Number.isFinite(ent.y2)) {
+        const spanWorld = Math.hypot(ent.x2 - ent.x, ent.y2 - ent.y);
+        const spanPt = spanWorld * effScale;
+        const line0 = lines[0] || '';
+        const naturalW = _measureTextEmUnits(line0) * fontPt * sx + Math.max(0, line0.length - 1) * charSpacePt;
+        if (spanPt > fontPt * 0.5 && naturalW > spanPt * 1.02) {
+          sx *= spanPt / naturalW;
+        }
+      }
+
+      const lineStepPt = fontPt * 1.25;
+      let maxLineW = 0;
+      for (let l = 0; l < lines.length; l++) {
+        const lw = _measureTextEmUnits(lines[l]) * fontPt * sx + Math.max(0, lines[l].length - 1) * charSpacePt;
+        if (lw > maxLineW) maxLineW = lw;
+      }
+      const padPt = m.pad * effScale;
+      const totalW = Math.max(maxLineW, ent.boxWidth ? ent.boxWidth * effScale - padPt * 2 : maxLineW) + padPt * 2;
+      const totalH = (lines.length === 1 ? fontPt : (lines.length - 1) * lineStepPt + fontPt) + padPt * 2;
+
+      const anchor = ent.anchor || 'left-bottom';
+      let localOffX = 0;
+      let localOffY = 0;
+      if (anchor.startsWith('center') || anchor === 'center') localOffX = -totalW * 0.5;
+      else if (anchor.startsWith('right')) localOffX = -totalW;
+      if (anchor.endsWith('middle') || anchor === 'center') localOffY = -totalH * 0.5;
+      else if (anchor.endsWith('top')) localOffY = -totalH;
+
+      // Vector textbox border if enabled
+      if (ent.isTextbox || ent.boxBorder) {
         const rad = (angleDeg * Math.PI) / 180;
         const cos = Math.cos(rad), sin = Math.sin(rad);
-        const ox = m.offsetX * effScale;
-        const oy = m.offsetY * effScale;
-        const bw = m.totalW * effScale;
-        const bh = m.totalH * effScale;
         const corners = [
-          [ox, oy], [ox + bw, oy], [ox + bw, oy + bh], [ox, oy + bh]
+          [localOffX, localOffY],
+          [localOffX + totalW, localOffY],
+          [localOffX + totalW, localOffY + totalH],
+          [localOffX, localOffY + totalH]
         ].map(([lx, ly]) => ({
           x: sp.x + lx * cos - ly * sin,
           y: sp.y + lx * sin + ly * cos
         }));
-        setStrokeStyle();
-        ops.push(`${_pdfFmt(corners[0].x)} ${_pdfFmt(corners[0].y)} m ${_pdfFmt(corners[1].x)} ${_pdfFmt(corners[1].y)} l ${_pdfFmt(corners[2].x)} ${_pdfFmt(corners[2].y)} l ${_pdfFmt(corners[3].x)} ${_pdfFmt(corners[3].y)} l h S`);
+        const bCol = resolveColor(ent, null, false, ent.boxBorderColor ?? ent.penColor);
+        setStrokeStyle(vectorOps, bCol, Math.max(0.24, lwPt), []);
+        vectorOps.push(`${_pdfFmt(corners[0].x)} ${_pdfFmt(corners[0].y)} m ${_pdfFmt(corners[1].x)} ${_pdfFmt(corners[1].y)} l ${_pdfFmt(corners[2].x)} ${_pdfFmt(corners[2].y)} l ${_pdfFmt(corners[3].x)} ${_pdfFmt(corners[3].y)} l h S`);
       }
 
+      const boxFillRgb = ent.boxFill
+        ? (colorMode === 'mono' ? [1, 1, 1] : _parseCssColorToRgb01(ent.boxFill))
+        : null;
+
       textJobs.push({
-        kind: 'text',
         pdfX: sp.x,
         pdfY: sp.y,
         fontPt,
+        scaleX: sx,
+        charSpacePt,
+        lineStepPt,
         angleDeg,
-        metrics: m,
-        worldToPt: effScale,
-        fontName: ent.fontName || 'MS Gothic',
+        align: 'left',
+        localOffX: localOffX + padPt,
+        localOffY: localOffY + padPt,
+        boxW: totalW - padPt * 2,
+        boxH: totalH - padPt * 2,
+        knockout: Boolean(boxFillRgb),
+        boxFillRgb,
+        isBold: Boolean(ent.isBold),
+        isItalic: Boolean(ent.isItalic),
+        lines,
         text: ent.text || '',
-        colorCss: col.css,
         rgb: col.rgb
       });
     } else if (ent.type === 'block') {
@@ -10162,54 +10634,55 @@ async function exportPdfBlob(doc, options = {}) {
     emitEntity(visible[i], layout.toPdf, 1, 0, 0);
   }
 
-  // Render Japanese text overlay layer (in browser) or fallback ASCII PDF text (in Node)
-  const textOverlay = await _renderTextOverlayLayer(textJobs, layout);
-  if (textOverlay) {
-    ops.push('q');
-    ops.push(`${_pdfFmt(layout.pageW)} 0 0 ${_pdfFmt(layout.pageH)} 0 0 cm`);
-    ops.push('/ImText Do');
-    ops.push('Q');
-  } else if (textJobs.length > 0) {
-    // Headless/Node fallback: emit PDF Type1 Helvetica text for ASCII characters
-    for (let i = 0; i < textJobs.length; i++) {
-      const job = textJobs[i];
-      const ascii = String(job.text || '').replace(/[^\x20-\x7E]/g, '?').replace(/[()\\]/g, '\\$&');
-      if (!ascii) continue;
-      ops.push('BT');
-      ops.push(`${_pdfFmt(job.rgb[0])} ${_pdfFmt(job.rgb[1])} ${_pdfFmt(job.rgb[2])} rg`);
-      ops.push(`/F1 ${_pdfFmt(job.fontPt)} Tf`);
-      ops.push(`1 0 0 1 ${_pdfFmt(job.pdfX)} ${_pdfFmt(job.pdfY)} Tm`);
-      ops.push(`(${ascii}) Tj`);
-      ops.push('ET');
-    }
+  // Assemble ordered PDF content stream
+  const ops = [];
+  // 1. White paper background
+  ops.push('1 1 1 rg');
+  ops.push(`0 0 ${_pdfFmt(layout.pageW)} ${_pdfFmt(layout.pageH)} re f`);
+
+  // 2. Clip to printable area (full page for JWW paper frame, margin-inset for generic fit)
+  ops.push('q');
+  if (layout.marginPt > 0) {
+    ops.push(`${_pdfFmt(layout.marginPt)} ${_pdfFmt(layout.marginPt)} ${_pdfFmt(layout.pageW - layout.marginPt * 2)} ${_pdfFmt(layout.pageH - layout.marginPt * 2)} re W n`);
+  } else {
+    ops.push(`0 0 ${_pdfFmt(layout.pageW)} ${_pdfFmt(layout.pageH)} re W n`);
+  }
+  ops.push('1 J 1 j'); // round caps & joins by default
+
+  // 3. Raster images (underlay)
+  for (let i = 0; i < imageOps.length; i++) ops.push(imageOps[i]);
+  // 4. Opaque solids (underneath linework)
+  for (let i = 0; i < solidOps.length; i++) ops.push(solidOps[i]);
+  // 5. Vector linework (lines, arcs, circles, hatches, points, dimension geometry)
+  for (let i = 0; i < vectorOps.length; i++) ops.push(vectorOps[i]);
+  // 6. White knockout boxes + crisp Type0 CJK vector text on top
+  for (let i = 0; i < textJobs.length; i++) {
+    _emitPdfVectorTextJob(ops, textJobs[i]);
   }
 
-  ops.push('Q'); // end clip
-
-  // Subtle drawing border frame inside margins
-  ops.push('0.6 0.6 0.6 RG 0.4 w [] 0 d');
-  ops.push(`${_pdfFmt(layout.marginPt)} ${_pdfFmt(layout.marginPt)} ${_pdfFmt(layout.pageW - layout.marginPt * 2)} ${_pdfFmt(layout.pageH - layout.marginPt * 2)} re S`);
+  ops.push('Q'); // end clip (no extra unwanted gray margin border frame)
 
   // Assemble PDF objects with byte-exact xref
-  const builder = new _PdfBuilder();
-  // Reserve IDs 1..3: Catalog(1), Pages(2), Page(3)
-  // We'll build resources first by calculating exact object IDs:
+  // Object layout:
   // 1: Catalog -> /Pages 2 0 R
   // 2: Pages -> /Kids [3 0 R]
   // 3: Page -> /Parent 2 0 R /Resources 4 0 R /Contents 5 0 R
-  // 4: Resources
+  // 4: Resources (/Font << /F1 6 0 R /FJP 7 0 R >> /ExtGState << /GSSolid 10 0 R /GSImg 11 0 R >> ...)
   // 5: Content stream
-  // 6: Font F1 (Helvetica)
-  // 7: ExtGState GSSolid (/ca 0.42)
-  // 8: ExtGState GSImg (/ca 0.78)
-  // 9+: Image XObjects & Text Overlay XObject (+ SMask)
-
+  // 6: Font F1 (Helvetica fallback)
+  // 7: Type0 Font FJP (/HeiseiKakuGo-W5-UniJIS-UTF16-H)
+  // 8: CIDFontType0 (/HeiseiKakuGo-W5, Adobe-Japan1-2)
+  // 9: FontDescriptor (/HeiseiKakuGo-W5)
+  // 10: ExtGState GSSolid (/ca 1.0 /CA 1.0)
+  // 11: ExtGState GSImg (/ca 1.0 /CA 1.0)
+  // 12: Info metadata dictionary
+  // 13+: Image XObjects
+  const builder = new _PdfBuilder();
   const contentStr = ops.join('\n');
   const contentRaw = _asciiBytes(contentStr);
   const contentFlate = await _deflateBytes(contentRaw);
 
-  // Build XObject dictionary entries starting at object ID 9
-  let nextObjId = 9;
+  let nextObjId = 13;
   const xObjRefs = [];
   const deferredObjs = [];
 
@@ -10223,20 +10696,6 @@ async function exportPdfBlob(doc, options = {}) {
     });
   }
 
-  if (textOverlay) {
-    const smaskId = nextObjId++;
-    const imgId = nextObjId++;
-    xObjRefs.push(`/ImText ${imgId} 0 R`);
-    deferredObjs.push({
-      dict: `/Type /XObject /Subtype /Image /Width ${textOverlay.width} /Height ${textOverlay.height} /ColorSpace /DeviceGray /BitsPerComponent 8${textOverlay.alphaFlate ? ' /Filter /FlateDecode' : ''}`,
-      bytes: textOverlay.alphaBytes
-    });
-    deferredObjs.push({
-      dict: `/Type /XObject /Subtype /Image /Width ${textOverlay.width} /Height ${textOverlay.height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /SMask ${smaskId} 0 R${textOverlay.rgbFlate ? ' /Filter /FlateDecode' : ''}`,
-      bytes: textOverlay.rgbBytes
-    });
-  }
-
   // Object 1: Catalog
   builder.addObject('<< /Type /Catalog /Pages 2 0 R >>');
   // Object 2: Pages
@@ -10245,22 +10704,34 @@ async function exportPdfBlob(doc, options = {}) {
   builder.addObject(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 ${_pdfFmt(layout.pageW)} ${_pdfFmt(layout.pageH)}] /Resources 4 0 R /Contents 5 0 R >>`);
   // Object 4: Resources
   const xObjDict = xObjRefs.length > 0 ? ` /XObject << ${xObjRefs.join(' ')} >>` : '';
-  builder.addObject(`<< /Font << /F1 6 0 R >> /ExtGState << /GSSolid 7 0 R /GSImg 8 0 R >>${xObjDict} >>`);
+  builder.addObject(`<< /Font << /F1 6 0 R /FJP 7 0 R >> /ExtGState << /GSSolid 10 0 R /GSImg 11 0 R >>${xObjDict} >>`);
   // Object 5: Content Stream
   builder.addStreamObject(contentFlate ? '/Filter /FlateDecode' : '', contentFlate || contentRaw);
   // Object 6: Standard Helvetica Font
   builder.addObject('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>');
-  // Object 7: ExtGState for translucent CAD solids
-  builder.addObject('<< /Type /ExtGState /ca 0.42 /CA 1.0 >>');
-  // Object 8: ExtGState for raster image overlays
-  builder.addObject('<< /Type /ExtGState /ca 0.85 /CA 1.0 >>');
+  // Object 7: Type0 CJK Font (Japanese + ASCII UTF-16BE)
+  builder.addObject('<< /Type /Font /Subtype /Type0 /BaseFont /HeiseiKakuGo-W5-UniJIS-UTF16-H /Encoding /UniJIS-UTF16-H /DescendantFonts [8 0 R] >>');
+  // Object 8: CIDFontType0 (Adobe-Japan1-2, half-width ASCII/kana 500, full-width 1000)
+  builder.addObject('<< /Type /Font /Subtype /CIDFontType0 /BaseFont /HeiseiKakuGo-W5 /CIDSystemInfo << /Registry (Adobe) /Ordering (Japan1) /Supplement 2 >> /FontDescriptor 9 0 R /DW 1000 /W [ 1 95 500 231 389 500 ] >>');
+  // Object 9: FontDescriptor
+  builder.addObject('<< /Type /FontDescriptor /FontName /HeiseiKakuGo-W5 /Flags 4 /FontBBox [-92 -250 1010 922] /ItalicAngle 0 /Ascent 857 /Descent -143 /CapHeight 737 /StemV 91 >>');
+  // Object 10: ExtGState for CAD solids (opaque matching JW-CAD)
+  builder.addObject('<< /Type /ExtGState /ca 1.0 /CA 1.0 >>');
+  // Object 11: ExtGState for raster image overlays
+  builder.addObject('<< /Type /ExtGState /ca 1.0 /CA 1.0 >>');
+  // Object 12: Document Info metadata
+  const docTitle = (doc.title || doc.filename || 'Jw_cad図面').replace(/\.(jww|jwc|sfc|sxf|dxf|pdf|png)$/i, '');
+  const nowStr = _pdfCreationDate();
+  const infoObjId = builder.addObject(
+    `<< /Title ${_pdfInfoUtf16Hex(docTitle)} /Creator (Jw_cad Web Ver.2) /Producer (Jw_cad Web Ver.2 Vector PDF Exporter) /CreationDate (${nowStr}) /ModDate (${nowStr}) >>`
+  );
 
-  // Objects 9+: XObjects
+  // Objects 13+: Image XObjects
   for (let i = 0; i < deferredObjs.length; i++) {
     builder.addStreamObject(deferredObjs[i].dict, deferredObjs[i].bytes);
   }
 
-  const pdfBytes = builder.buildUint8Array();
+  const pdfBytes = builder.buildUint8Array(infoObjId);
   return new Blob([pdfBytes], { type: 'application/pdf' });
 }
 
@@ -10293,12 +10764,13 @@ function openPrintWindow(doc, options = {}) {
     zoom: layout.worldToPt * ptToPx
   };
 
-  // If monochrome requested, temporarily clone palette override
+  // If monochrome requested, temporarily clone palette override with pure black
   const printDoc = colorMode === 'mono'
     ? {
         ...doc,
         penColorPalette: Object.fromEntries(
-          Array.from({ length: 16 }, (_, idx) => [idx + 1, { light: '#000000', dark: '#000000' }])
+          [...Array.from({ length: 16 }, (_, idx) => [idx + 1, { light: '#000000', dark: '#000000' }]),
+           ...Array.from({ length: 257 }, (_, idx) => [idx + 100, { light: '#000000', dark: '#000000' }])]
         ),
         entities: visible.map((e) => (e.customColor ? { ...e, customColor: '#000000' } : e))
       }
@@ -10317,7 +10789,7 @@ function openPrintWindow(doc, options = {}) {
   });
 
   const dataUrl = canvas.toDataURL('image/png');
-  const title = (doc.filename || 'Jw_cad図面').replace(/[<>&"]/g, '');
+  const title = (doc.title || doc.filename || 'Jw_cad図面').replace(/[<>&"]/g, '');
   const html = `<!DOCTYPE html>
 <html lang="ja">
 <head>
@@ -14668,8 +15140,13 @@ class JwCadWebApp {
     const modal = document.getElementById('printPdfModalBackdrop');
     if (!modal) return;
     const pSel = document.getElementById('printPaperSize');
-    if (pSel && ['A4', 'A3', 'A2', 'A1'].includes(this.doc.paperSize)) {
+    if (pSel && ['A4', 'A3', 'A2', 'A1', 'A0', 'B4', 'B5'].includes(this.doc.paperSize)) {
       pSel.value = this.doc.paperSize;
+    }
+    const oSel = document.getElementById('printOrientation');
+    if (oSel && this.doc.printerSet != null) {
+      // JWW printerSet bit 0/orientation: default landscape for CAD sheets
+      oSel.value = 'landscape';
     }
     modal.classList.add('open');
   }
@@ -14678,10 +15155,13 @@ class JwCadWebApp {
     const paperSize = document.getElementById('printPaperSize')?.value || 'A3';
     const orientation = document.getElementById('printOrientation')?.value || 'landscape';
     const scaleRaw = document.getElementById('printScale')?.value || 'fit';
-    const scale = scaleRaw === 'fit' ? 'fit' : Number(scaleRaw) || 'fit';
+    const isNumeric = scaleRaw !== 'fit' && scaleRaw !== 'paper' && Number(scaleRaw) > 0;
+    const scale = isNumeric ? Number(scaleRaw) : scaleRaw;
+    const scaleMode = isNumeric ? 'custom' : scaleRaw;
+    const customScale = isNumeric ? Number(scaleRaw) : null;
     const colorMode = document.getElementById('printColorMode')?.value || 'color';
     const includeAux = Boolean(document.getElementById('printIncludeAux')?.checked);
-    return { paperSize, orientation, scale, colorMode, includeAux };
+    return { paperSize, orientation, scale, scaleMode, customScale, colorMode, includeAux };
   }
 
   async runPdfExport() {
